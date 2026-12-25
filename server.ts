@@ -1276,6 +1276,13 @@ process.on('uncaughtException', (err) => {
 
 if (!process.env.VERCEL) {
   startServer();
+} else {
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[Server Error]', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
 }
 
 export default app;
