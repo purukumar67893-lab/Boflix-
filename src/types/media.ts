@@ -93,11 +93,28 @@ export interface SubtitleTrack {
   url: string;
 }
 
+export type StreamLanguage = 'hi' | 'en' | 'ja' | 'orig' | 'ta' | 'te' | 'ml' | 'kn';
+
+export const STREAM_LANGUAGE_OPTIONS: Array<{ code: StreamLanguage; label: string }> = [
+  { code: 'hi', label: 'Hindi' },
+  { code: 'en', label: 'English' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'orig', label: 'Original' },
+  { code: 'ta', label: 'Tamil' },
+  { code: 'te', label: 'Telugu' },
+  { code: 'ml', label: 'Malayalam' },
+  { code: 'kn', label: 'Kannada' },
+];
+
 export interface StreamServer {
   id: string;
   name: string;
+  shortName: string;
   quality: string;
   embedUrl: string;
+  languages: string[];
+  recommended?: boolean;
+  sandboxSensitive?: boolean;
   hlsUrl?: string;
   hlsProxyUrl?: string;
 }
@@ -108,6 +125,11 @@ export interface StreamResponse {
   mediaType: MediaType;
   season: number;
   episode: number;
+  language: StreamLanguage;
+  resolvedLanguage?: StreamLanguage;
+  dubFound?: boolean;
+  isJapanese?: boolean;
+  availableLanguages: StreamLanguage[];
   directStreams: DirectStreamOption[];
   subtitles: SubtitleTrack[];
   servers: StreamServer[];

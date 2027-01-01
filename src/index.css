@@ -8,15 +8,15 @@
 
 @layer base {
   html {
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: #050b14;
+    color: #f1f5f9;
     font-family: var(--font-sans);
     color-scheme: dark;
   }
 
   body {
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: #050b14;
+    color: #f1f5f9;
     overflow-x: hidden;
   }
 

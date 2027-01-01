@@ -76,12 +76,12 @@ export function TrendingNowRow({
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <div className="flex items-center gap-2">
-              <Flame className="h-5 w-5 text-rose-500 shrink-0" aria-hidden="true" />
+              <Flame className="h-5 w-5 text-[#0ea5e9] shrink-0" aria-hidden="true" />
               <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-white">
                 Trending Now
               </h2>
             </div>
-            <p className="mt-1 text-sm text-zinc-400">
+            <p className="mt-1 text-sm text-slate-400">
               {collection?.subtitle || 'Most popular movies and web series streaming right now'}
             </p>
           </div>
@@ -91,7 +91,7 @@ export function TrendingNowRow({
             <div
               role="group"
               aria-label="Filter Trending Now by format"
-              className="inline-flex items-center rounded-lg border border-white/10 bg-[#141418] p-1"
+              className="inline-flex items-center rounded-lg border border-white/10 bg-[#0b1729] p-1"
             >
               {FILTER_OPTIONS.map((opt) => {
                 const active = filter === opt.value;
@@ -101,10 +101,10 @@ export function TrendingNowRow({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setFilter(opt.value)}
-                    className={`min-h-[32px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                    className={`min-h-[32px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9] ${
                       active
-                        ? 'bg-rose-600 text-white'
-                        : 'text-zinc-300 hover:bg-white/6 hover:text-white'
+                        ? 'bg-[#0ea5e9] text-[#04101d]'
+                        : 'text-slate-300 hover:bg-white/6 hover:text-white'
                     }`}
                   >
                     {opt.label}
@@ -118,7 +118,7 @@ export function TrendingNowRow({
                 type="button"
                 onClick={() => scrollRow('left')}
                 aria-label="Scroll Trending Now left"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#141418] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0b1729] text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
@@ -126,7 +126,7 @@ export function TrendingNowRow({
                 type="button"
                 onClick={() => scrollRow('right')}
                 aria-label="Scroll Trending Now right"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#141418] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0b1729] text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -136,7 +136,7 @@ export function TrendingNowRow({
               <button
                 type="button"
                 onClick={() => onViewAll(collection)}
-                className="inline-flex min-h-[40px] items-center rounded-lg border border-white/10 bg-[#141418] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-rose-500/50 hover:text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                className="inline-flex min-h-[40px] items-center rounded-lg border border-white/10 bg-[#0b1729] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#0ea5e9]/50 hover:text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]"
               >
                 View All ({collection.totalResults.toLocaleString()})
               </button>
@@ -148,25 +148,25 @@ export function TrendingNowRow({
           <div className="no-scrollbar flex gap-4 overflow-x-auto pb-2">
             {Array.from({ length: 7 }).map((_, idx) => (
               <div key={idx} className="w-[160px] sm:w-[190px] lg:w-[210px] shrink-0 space-y-2.5">
-                <div className="aspect-[3/4] w-full animate-pulse rounded-xl bg-[#141418]" />
-                <div className="h-4 w-3/4 animate-pulse rounded bg-[#141418]" />
-                <div className="h-3 w-1/2 animate-pulse rounded bg-[#141418]" />
+                <div className="aspect-[3/4] w-full animate-pulse rounded-xl bg-[#0b1729]" />
+                <div className="h-4 w-3/4 animate-pulse rounded bg-[#0b1729]" />
+                <div className="h-3 w-1/2 animate-pulse rounded bg-[#0b1729]" />
               </div>
             ))}
           </div>
         ) : error ? (
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-950/20 px-5 py-4">
-            <p className="text-sm text-rose-200">{error}</p>
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-[#0ea5e9]/30 bg-rose-950/20 px-5 py-4">
+            <p className="text-sm text-sky-200">{error}</p>
             <button
               type="button"
               onClick={() => setReloadTick((n) => n + 1)}
-              className="inline-flex min-h-[36px] items-center rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500 shrink-0"
+              className="inline-flex min-h-[36px] items-center rounded-lg bg-[#0ea5e9] text-[#04101d] hover:bg-[#38bdf8] shrink-0"
             >
               Retry
             </button>
           </div>
         ) : items.length === 0 ? (
-          <div className="rounded-xl border border-white/8 bg-[#141418] px-5 py-6 text-sm text-zinc-400">
+          <div className="rounded-xl border border-white/8 bg-[#0b1729] px-5 py-6 text-sm text-slate-400">
             No trending titles matched this filter.
           </div>
         ) : (

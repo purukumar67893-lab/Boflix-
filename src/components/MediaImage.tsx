@@ -9,6 +9,7 @@ interface MediaImageProps {
   mediaType?: MediaType;
   variant?: 'poster' | 'backdrop';
   className?: string;
+  priority?: boolean;
 }
 
 export function MediaImage({
@@ -17,6 +18,7 @@ export function MediaImage({
   mediaType = 'movie',
   variant = 'poster',
   className = '',
+  priority = false,
 }: MediaImageProps) {
   const [hasError, setHasError] = useState(false);
 
@@ -53,7 +55,9 @@ export function MediaImage({
     <img
       src={activeSrc}
       alt={alt}
-      loading="lazy"
+      loading={priority ? 'eager' : 'lazy'}
+      decoding="async"
+      fetchPriority={priority ? 'high' : 'auto'}
       referrerPolicy="no-referrer"
       onError={() => {
         if (!hasError) setHasError(true);

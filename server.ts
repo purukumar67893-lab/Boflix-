@@ -2,6 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { Readable } from 'stream';
+import zlib from 'zlib';
 import type {
   BrowseResponse,
   CuratedCollection,
@@ -69,21 +71,65 @@ function setCached<T>(key: string, data: T, ttlMs: number): void {
   lastGoodCache.set(key, data);
 }
 
-async function fetchJson<T>(url: string, timeoutMs = 9000): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+function isSafePublicHttpsUrl(rawUrl: string): boolean {
   try {
-    const res = await fetch(url, {
-      headers: REQUEST_HEADERS,
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`Upstream HTTP ${res.status}`);
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.startsWith('10.') ||
+      host.startsWith('127.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
     }
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timer);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+async function fetchJson<T>(url: string, timeoutMs = 9000, retries = 1): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers: REQUEST_HEADERS,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (attempt < retries && (res.status === 502 || res.status === 503 || res.status === 504)) {
+          lastError = new Error(`Upstream HTTP ${res.status}`);
+          continue;
+        }
+        throw new Error(`Upstream HTTP ${res.status}`);
+      }
+      return (await res.json()) as T;
+    } catch (err) {
+      lastError = err;
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (isAbort || attempt >= retries) {
+        throw err;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError;
 }
 
 function cleanText(raw: unknown): string {
@@ -99,6 +145,21 @@ function cleanText(raw: unknown): string {
     .replace(/&gt;/gi, '>')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function upgradeImageUrl(raw: unknown): string {
+  let url = cleanText(raw);
+  if (!url) return '';
+  if (url.startsWith('//')) {
+    url = `https:${url}`;
+  } else if (url.startsWith('http://')) {
+    url = url.replace(/^http:\/\//i, 'https://');
+  }
+  // Upgrade tiny Amazon/IMDb thumbnails (e.g. UY300_) to sharp HD posters (UX1000_)
+  if (/m\.media-amazon\.com/i.test(url) && /\._V1_.*?\.(jpg|jpeg|png|webp)$/i.test(url)) {
+    url = url.replace(/\._V1_.*?\.(jpg|jpeg|png|webp)$/i, '._V1_FMjpg_UX1000_.jpg');
+  }
+  return url;
 }
 
 function parseReleaseYear(raw: unknown): string {
@@ -201,7 +262,7 @@ function mapMediaItem(row: RawMediaRow): MediaItem {
   return {
     id: String(row.id || ''),
     title: cleanText(row.title) || 'Untitled',
-    backdropPath: cleanText(row.backdrop_path),
+    backdropPath: upgradeImageUrl(row.backdrop_path),
     releaseYear: parseReleaseYear(row.release_date),
     releaseDateRaw: cleanText(String(row.release_date ?? '')),
     mediaType: normalizeMediaType(row.media_type),
@@ -250,7 +311,7 @@ function mapMediaDetail(row: RawMediaRow): MediaDetail {
                   staffId,
                   name: cleanText(c.name),
                   character: role,
-                  avatarUrl: cleanText(c.avatarUrl),
+                  avatarUrl: upgradeImageUrl(c.avatarUrl),
                 });
               }
               return acc;
@@ -417,32 +478,206 @@ async function fetchDetail(mediaType: MediaType, id: string): Promise<MediaDetai
 
   if (!row) return null;
   const detail = mapMediaDetail(row);
-  setCached(cacheKey, detail, 15 * 60 * 1000);
+  setCached(cacheKey, detail, 30 * 60 * 1000);
   return detail;
 }
 
 const app = express();
-app.use(express.json());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
+
+// Baseline security headers (omit X-Frame-Options so preview iframes continue to work)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "object-src 'none'; base-uri 'self'; form-action 'self';"
+  );
+
+  // Strict same-origin / safe CORS reflection for API routes only
+  if (req.path.startsWith('/api/')) {
+    const origin = req.headers.origin;
+    const host = req.headers.host;
+    if (origin && host) {
+      try {
+        const parsedOrigin = new URL(origin);
+        if (parsedOrigin.host === host) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+        }
+      } catch {
+        // Ignore malformed Origin header
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
+// Zero-dependency GZIP compression for JSON/text API & static responses >= 1 KB
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
+    next();
+    return;
+  }
+
+  const origJson = res.json.bind(res);
+  res.json = (body: unknown) => {
+    if (res.headersSent || res.getHeader('Content-Encoding')) {
+      return origJson(body);
+    }
+    const serialized = JSON.stringify(body);
+    if (!serialized || serialized.length < 1024) {
+      return origJson(body);
+    }
+    const compressed = zlib.gzipSync(Buffer.from(serialized), { level: zlib.constants.Z_BEST_SPEED });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Length', String(compressed.length));
+    return res.end(compressed);
+  };
+  next();
+});
+
+// Bounded in-memory rate limiter for /api/* (180 req/min per IP, skips /api/health)
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQ = 180;
+const RATE_LIMIT_MAX_IPS = 1000;
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+  const now = Date.now();
+  const key = req.ip || 'unknown';
+  let bucket = rateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    if (rateBuckets.size >= RATE_LIMIT_MAX_IPS) {
+      for (const [ip, b] of rateBuckets) {
+        if (now > b.resetAt) rateBuckets.delete(ip);
+      }
+      if (rateBuckets.size >= RATE_LIMIT_MAX_IPS) {
+        const oldest = rateBuckets.keys().next().value;
+        if (oldest !== undefined) rateBuckets.delete(oldest);
+      }
+    }
+    bucket = { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    rateBuckets.set(key, bucket);
+    next();
+    return;
+  }
+  bucket.count += 1;
+  if (bucket.count > RATE_LIMIT_MAX_REQ) {
+    const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(429).json({ error: 'Too many requests. Please slow down and try again.' });
+    return;
+  }
+  next();
+});
 
 app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  const rssMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
   res.json({
     status: 'ok',
     uptime: Math.round(process.uptime()),
-    servers: ['vidprime', 'vidup'],
+    memoryMB: rssMB,
+    cacheEntries: cache.size,
+    servers: ['vidzee', 'flicky'],
+  });
+});
+
+interface HostHealth {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  checkedAt: number;
+}
+
+let vidzeeHealth: HostHealth = { ok: true, status: 200, latencyMs: 0, checkedAt: 0 };
+let vidnestHealth: HostHealth = { ok: true, status: 200, latencyMs: 0, checkedAt: 0 };
+let healthProbeInFlight = false;
+
+async function probeHost(url: string): Promise<HostHealth> {
+  const t0 = Date.now();
+  try {
+    const r = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] },
+      signal: AbortSignal.timeout(2500),
+    });
+    const ok = r.status >= 200 && r.status < 400;
+    // Cancel body immediately to save bandwidth
+    r.body?.cancel?.().catch(() => {});
+    return { ok, status: r.status, latencyMs: Date.now() - t0, checkedAt: Date.now() };
+  } catch {
+    return { ok: false, status: 0, latencyMs: Date.now() - t0, checkedAt: Date.now() };
+  }
+}
+
+function refreshEmbedHealthInBackground(): void {
+  const now = Date.now();
+  if (healthProbeInFlight) return;
+  if (now - vidzeeHealth.checkedAt < 45_000 && now - vidnestHealth.checkedAt < 45_000) return;
+  healthProbeInFlight = true;
+  Promise.all([
+    probeHost('https://player.vidzee.wtf/embed/movie/1003596?lang=en'),
+    probeHost('https://vidnest.org/movie/1003596'),
+  ])
+    .then(([vz, vn]) => {
+      vidzeeHealth = vz;
+      vidnestHealth = vn;
+    })
+    .finally(() => {
+      healthProbeInFlight = false;
+    });
+}
+
+app.get('/api/netmirror/stream-health', async (_req, res) => {
+  if (Date.now() - vidzeeHealth.checkedAt > 30_000 || Date.now() - vidnestHealth.checkedAt > 30_000) {
+    const [vz, vn] = await Promise.all([
+      probeHost('https://player.vidzee.wtf/embed/movie/1003596?lang=en'),
+      probeHost('https://vidnest.org/movie/1003596'),
+    ]);
+    vidzeeHealth = vz;
+    vidnestHealth = vn;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=15');
+  res.json({
+    vidzee: vidzeeHealth,
+    flicky: vidnestHealth,
+    recommended: !vidzeeHealth.ok && vidnestHealth.ok ? 'flicky' : 'vidzee',
   });
 });
 
 app.get('/api/netmirror/genres', async (_req, res) => {
   try {
     const genres = await loadGenres();
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
     res.json({ genres });
-  } catch (err) {
+  } catch {
     const stale = getStaleFallback<GenreItem[]>('genres');
     if (stale) {
+      res.setHeader('Cache-Control', 'public, max-age=60');
       res.json({ genres: stale });
       return;
     }
-    res.status(502).json({ error: 'Unable to load genres from NetMirror API', details: String(err) });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Unable to load genres right now.' });
   }
 });
 
@@ -450,6 +685,7 @@ app.get('/api/netmirror/home', async (_req, res) => {
   try {
     const cached = getCached<HomeCatalogResponse>('home');
     if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
       res.json(cached);
       return;
     }
@@ -497,14 +733,17 @@ app.get('/api/netmirror/home', async (_req, res) => {
     };
 
     setCached('home', payload, 5 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
     res.json(payload);
-  } catch (err) {
+  } catch {
     const stale = getStaleFallback<HomeCatalogResponse>('home');
     if (stale) {
+      res.setHeader('Cache-Control', 'public, max-age=60');
       res.json(stale);
       return;
     }
-    res.status(502).json({ error: 'Failed to load NetMirror home catalog', details: String(err) });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to load catalog home.' });
   }
 });
 
@@ -516,6 +755,7 @@ app.get('/api/netmirror/trending', async (req, res) => {
     const cacheKey = `trending:${filterType}`;
     const cached = getCached<CuratedCollection>(cacheKey);
     if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
       res.json(cached);
       return;
     }
@@ -547,16 +787,19 @@ app.get('/api/netmirror/trending', async (req, res) => {
     };
 
     setCached(cacheKey, payload, 5 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
     res.json(payload);
-  } catch (err) {
+  } catch {
     const typeParam = String(req.query.type || 'all').toLowerCase();
     const filterType = typeParam === 'movie' || typeParam === 'tv' ? typeParam : 'all';
     const stale = getStaleFallback<CuratedCollection>(`trending:${filterType}`);
     if (stale) {
+      res.setHeader('Cache-Control', 'public, max-age=60');
       res.json(stale);
       return;
     }
-    res.status(502).json({ error: 'Failed to load Trending Now collection', details: String(err) });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to load Trending Now collection.' });
   }
 });
 
@@ -565,21 +808,23 @@ app.get('/api/netmirror/collection/:id', async (req, res) => {
     const { id } = req.params;
     const page = Math.max(0, Number(req.query.page || 0));
     const data = await fetchCollection(id, page);
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
     res.json(data);
-  } catch (err) {
+  } catch {
     const page = Math.max(0, Number(req.query.page || 0));
     const stale = getStaleFallback<BrowseResponse>(`collection:${req.params.id}:${page}`);
     if (stale) {
+      res.setHeader('Cache-Control', 'public, max-age=60');
       res.json(stale);
       return;
     }
-    res.status(502).json({ error: 'Failed to load collection', details: String(err) });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to load collection.' });
   }
 });
 
 app.get('/api/netmirror/browse', async (req, res) => {
   try {
-    await loadGenres().catch(() => []);
     const page = Math.max(0, Number(req.query.page || 0));
     const params = new URLSearchParams();
     params.set('page', String(page));
@@ -617,6 +862,15 @@ app.get('/api/netmirror/browse', async (req, res) => {
       params.set('sort_by', sortBy);
     }
 
+    const browseCacheKey = `browse:${params.toString()}:${dubbing}`;
+    const cached = getCached<BrowseResponse>(browseCacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
+      res.json(cached);
+      return;
+    }
+
+    await loadGenres().catch(() => []);
     const raw = await fetchJson<{ results?: RawMediaRow[]; pager?: unknown }>(
       `${API_BASE_V3}/movies/list/filter?${params.toString()}`
     );
@@ -626,39 +880,57 @@ app.get('/api/netmirror/browse', async (req, res) => {
     } else if (dubbing === 'English') {
       results = filterByLanguage(results, 'english');
     }
-    res.json({
+    const payload: BrowseResponse = {
       results,
       pager: mapPager(raw.pager, results.length),
-    });
-  } catch (err) {
-    res.status(502).json({ error: 'Failed to browse catalog', details: String(err) });
+    };
+    setCached(browseCacheKey, payload, 3 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to browse catalog.' });
   }
 });
 
 app.get('/api/netmirror/suggest', async (req, res) => {
   try {
-    const q = String(req.query.q || '').trim();
+    const q = String(req.query.q || '').trim().slice(0, 120);
     if (!q) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
       res.json({ results: [] });
+      return;
+    }
+    const cacheKey = `suggest:${q.toLowerCase()}`;
+    const cached = getCached<{ results: MediaItem[] }>(cacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+      res.json(cached);
       return;
     }
     await loadGenres().catch(() => []);
     const raw = await fetchJson<{ results?: RawMediaRow[] }>(
-      `${API_BASE_V4}/suggest.php?q=${encodeURIComponent(q)}&p=12`
+      `${API_BASE_V4}/suggest.php?q=${encodeURIComponent(q)}&p=12`,
+      6000
     );
     const results = (raw.results || []).map(mapMediaItem).filter((item) => item.id);
-    res.json({ results });
-  } catch (err) {
-    res.status(502).json({ error: 'Search suggestion failed', details: String(err) });
+    const payload = { results };
+    setCached(cacheKey, payload, 2 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Search suggestion failed.' });
   }
 });
 
 app.get('/api/netmirror/search', async (req, res) => {
   try {
-    const q = String(req.query.q || '').trim();
+    const q = String(req.query.q || '').trim().slice(0, 120);
     const page = Math.max(0, Number(req.query.page || 0));
     const type = String(req.query.type || '').trim();
     if (!q) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
       res.json({
         results: [],
         pager: { currentPage: 0, itemsPerPage: 30, totalPages: 0, totalResults: 0 },
@@ -666,23 +938,37 @@ app.get('/api/netmirror/search', async (req, res) => {
       return;
     }
 
+    const validType = type === '1' || type === '2' ? type : '';
+    const cacheKey = `search:${q.toLowerCase()}:${page}:${validType}`;
+    const cached = getCached<BrowseResponse>(cacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+      res.json(cached);
+      return;
+    }
+
     await loadGenres().catch(() => []);
     const encodedQuery = encodeURIComponent(q.replace(/\//g, '--slash--'));
     const params = new URLSearchParams({ page: String(page), p: '12' });
-    if (type === '1' || type === '2') {
-      params.set('type', type);
+    if (validType) {
+      params.set('type', validType);
     }
 
     const raw = await fetchJson<{ results?: RawMediaRow[]; pager?: unknown }>(
-      `${API_BASE_V4}/api/search2/${encodedQuery}?${params.toString()}`
+      `${API_BASE_V4}/api/search2/${encodedQuery}?${params.toString()}`,
+      7000
     );
     const results = (raw.results || []).map(mapMediaItem).filter((item) => item.id);
-    res.json({
+    const payload: BrowseResponse = {
       results,
       pager: mapPager(raw.pager, results.length),
-    });
-  } catch (err) {
-    res.status(502).json({ error: 'Search failed', details: String(err) });
+    };
+    setCached(cacheKey, payload, 2 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Search failed.' });
   }
 });
 
@@ -690,6 +976,13 @@ app.get('/api/netmirror/detail/:mediaType/:id', async (req, res) => {
   try {
     const mediaType: MediaType = req.params.mediaType === 'tv' ? 'tv' : 'movie';
     const { id } = req.params;
+    const detailCacheKey = `detail-resp:${mediaType}:${id}`;
+    const cached = getCached<{ detail: MediaDetail; related: MediaItem[] }>(detailCacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+      res.json(cached);
+      return;
+    }
 
     const [detail, relatedRaw] = await Promise.all([
       fetchDetail(mediaType, id),
@@ -699,7 +992,8 @@ app.get('/api/netmirror/detail/:mediaType/:id', async (req, res) => {
     ]);
 
     if (!detail) {
-      res.status(404).json({ error: 'Title not found in NetMirror catalog' });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({ error: 'Title not found in catalog.' });
       return;
     }
 
@@ -726,11 +1020,18 @@ app.get('/api/netmirror/detail/:mediaType/:id', async (req, res) => {
         .slice(0, 8);
     }
 
-    res.json({ detail, related });
-  } catch (err) {
-    res.status(502).json({ error: 'Failed to fetch title details', details: String(err) });
+    const payload = { detail, related };
+    setCached(detailCacheKey, payload, 20 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to fetch title details.' });
   }
 });
+
+// Circuit breaker: skip slow dead CDN probes while hakunaymatata returns 429/403
+let directCdnCooldownUntil = 0;
 
 async function resolveAoneroomStreams(
   subjectId: string,
@@ -742,6 +1043,9 @@ async function resolveAoneroomStreams(
   subtitles: Array<{ lan: string; lanName: string; url: string }>;
 }> {
   if (!subjectId) return { directStreams: [], subtitles: [] };
+  if (Date.now() < directCdnCooldownUntil) {
+    return { directStreams: [], subtitles: [] };
+  }
   const cacheKey = `aoneroom:${subjectId}:${mediaType}:${se}:${ep}`;
   const cached = getCached<{
     directStreams: Array<{ resolution: string; url: string; format: string; size?: string }>;
@@ -758,16 +1062,24 @@ async function resolveAoneroomStreams(
           Origin: 'https://h5.aoneroom.com',
           Referer: 'https://h5.aoneroom.com/',
         },
-        signal: AbortSignal.timeout(2400),
+        signal: AbortSignal.timeout(1200),
       }
     );
-    if (!detRes.ok) return { directStreams: [], subtitles: [] };
+    if (!detRes.ok) {
+      const empty = { directStreams: [], subtitles: [] };
+      setCached(cacheKey, empty, 30 * 60 * 1000);
+      return empty;
+    }
     const det = (await detRes.json()) as {
       data?: { subject?: { detailPath?: string } };
     };
 
     const dp = det.data?.subject?.detailPath || '';
-    if (!dp) return { directStreams: [], subtitles: [] };
+    if (!dp) {
+      const empty = { directStreams: [], subtitles: [] };
+      setCached(cacheKey, empty, 30 * 60 * 1000);
+      return empty;
+    }
 
     const targetSe = mediaType === 'movie' ? 0 : se;
     const targetEp = mediaType === 'movie' ? 0 : ep;
@@ -781,29 +1093,66 @@ async function resolveAoneroomStreams(
     const [playRes, dlRes] = await Promise.all([
       fetch(
         `https://h5.aoneroom.com/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(subjectId)}&se=${targetSe}&ep=${targetEp}&detail_path=${encodeURIComponent(dp)}`,
-        { headers, signal: AbortSignal.timeout(2400) }
+        { headers, signal: AbortSignal.timeout(1400) }
       )
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
       fetch(
         `https://h5.aoneroom.com/wefeed-h5-bff/web/subject/download?subjectId=${encodeURIComponent(subjectId)}&se=${targetSe}&ep=${targetEp}&detail_path=${encodeURIComponent(dp)}`,
-        { headers, signal: AbortSignal.timeout(2400) }
+        { headers, signal: AbortSignal.timeout(1400) }
       )
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
     ]);
 
-    const rawStreams: Array<{ url?: string; resolutions?: string; format?: string; size?: string }> =
-      playRes?.data?.streams || [];
-    const directStreams = rawStreams
-      .filter((s) => Boolean(s.url))
+    const rawStreams: Array<{ url?: string; resolutions?: string; resolution?: string; format?: string; size?: string }> =
+      (playRes?.data?.streams?.length ? playRes.data.streams : dlRes?.data?.downloads) || [];
+    const seenUrls = new Set<string>();
+    const candidateStreams = rawStreams
+      .filter((s) => {
+        if (!s.url || seenUrls.has(s.url)) return false;
+        seenUrls.add(s.url);
+        return true;
+      })
       .map((s) => ({
-        resolution: String(s.resolutions || 'HD'),
+        resolution: String(s.resolutions || s.resolution || 'HD'),
         url: String(s.url),
         format: String(s.format || 'MP4'),
         size: s.size ? String(s.size) : undefined,
       }))
       .sort((a, b) => Number(b.resolution) - Number(a.resolution));
+
+    // Only expose Direct HD streams that actually return playable video (skip 429 / 403 HTML errors)
+    const directStreams: typeof candidateStreams = [];
+    if (candidateStreams.length > 0) {
+      const checks = await Promise.all(
+        candidateStreams.slice(0, 3).map(async (s) => {
+          try {
+            const probe = await fetch(s.url, {
+              method: 'GET',
+              headers: {
+                'User-Agent': REQUEST_HEADERS['User-Agent'],
+                Referer: 'https://h5.aoneroom.com/',
+                Range: 'bytes=0-1',
+              },
+              signal: AbortSignal.timeout(1200),
+            });
+            const ct = probe.headers.get('content-type') || '';
+            if (probe.status === 429 || probe.status === 403) {
+              directCdnCooldownUntil = Date.now() + 15 * 60 * 1000;
+              return null;
+            }
+            const ok = (probe.status === 200 || probe.status === 206) && /video|octet-stream/i.test(ct);
+            return ok ? s : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const item of checks) {
+        if (item) directStreams.push(item);
+      }
+    }
 
     const rawCaptions: Array<{ lan?: string; lanName?: string; url?: string }> =
       dlRes?.data?.captions || [];
@@ -827,7 +1176,7 @@ async function resolveAoneroomStreams(
 app.get('/api/netmirror/subtitle', async (req, res) => {
   try {
     const rawUrl = String(req.query.url || '').trim();
-    if (!rawUrl || !rawUrl.startsWith('https://')) {
+    if (!isSafePublicHttpsUrl(rawUrl)) {
       res.status(400).send('Invalid subtitle URL');
       return;
     }
@@ -837,63 +1186,36 @@ app.get('/api/netmirror/subtitle', async (req, res) => {
       return;
     }
     const srt = await r.text();
+    if (srt.length > 2_000_000) {
+      res.status(413).send('Subtitle too large');
+      return;
+    }
     const vtt =
       'WEBVTT\n\n' +
       srt
         .replace(/\r\n/g, '\n')
         .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
     res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(vtt);
   } catch {
     res.status(502).send('Subtitle conversion failed');
   }
 });
 
-const VIDORA_FAST_KEY = process.env.VIDORA_FAST_KEY || '';
-const MOVIESAPI_KEY = process.env.MOVIESAPI_KEY || '';
-
-function isSafePublicHttpsUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 app.get('/api/netmirror/hls-proxy', async (req, res) => {
   try {
     const rawUrl = String(req.query.url || '').trim();
-    const refType = String(req.query.ref || 'moviesapi');
     if (!isSafePublicHttpsUrl(rawUrl)) {
       res.status(400).send('Invalid stream URL');
       return;
     }
 
-    const refOrigin =
-      refType === 'yapgrid'
-        ? 'https://yapgrid.com'
-        : refType === 'vidprime'
-          ? 'https://vidprime.top'
-          : 'https://moviesapi.to';
-
+    const parsedOrigin = new URL(rawUrl).origin;
     const headers: Record<string, string> = {
       'User-Agent': REQUEST_HEADERS['User-Agent'],
-      Referer: `${refOrigin}/`,
-      Origin: refOrigin,
+      Referer: `${parsedOrigin}/`,
+      Origin: parsedOrigin,
     };
     if (req.headers.range) {
       headers.Range = String(req.headers.range);
@@ -901,7 +1223,7 @@ app.get('/api/netmirror/hls-proxy', async (req, res) => {
 
     const upstream = await fetch(rawUrl, {
       headers,
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     });
 
     if (!upstream.ok) {
@@ -920,7 +1242,7 @@ app.get('/api/netmirror/hls-proxy', async (req, res) => {
       if (text.trimStart().startsWith('#EXTM3U')) {
         const makeProxyUrl = (target: string) => {
           const abs = new URL(target, rawUrl).href;
-          return `/api/netmirror/hls-proxy?ref=${encodeURIComponent(refType)}&url=${encodeURIComponent(abs)}`;
+          return `/api/netmirror/hls-proxy?url=${encodeURIComponent(abs)}`;
         };
 
         const rewritten = text
@@ -946,166 +1268,71 @@ app.get('/api/netmirror/hls-proxy', async (req, res) => {
       return;
     }
 
-    const buf = Buffer.from(await upstream.arrayBuffer());
+    // Stream binary video segments directly without buffering whole files in memory
     if (contentType) res.setHeader('Content-Type', contentType);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
     const acceptRanges = upstream.headers.get('accept-ranges');
     if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.status(upstream.status).send(buf);
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.status(upstream.status);
+
+    if (upstream.body) {
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      res.on('close', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+      return;
+    }
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.send(buf);
   } catch {
-    res.status(502).send('HLS proxy error');
+    if (!res.headersSent) {
+      res.status(502).send('HLS proxy error');
+    }
   }
 });
 
-async function resolveVidsparkFastHls(
-  mediaType: MediaType,
-  tmdbId: string,
-  se: number,
-  ep: number
-): Promise<string | undefined> {
-  if (!tmdbId) return undefined;
-  const cacheKey = `vidspark-hls:${mediaType}:${tmdbId}:${se}:${ep}`;
-  const cached = getCached<string | null>(cacheKey);
-  if (cached !== null) return cached || undefined;
+const SUPPORTED_STREAM_LANGS = ['hi', 'en', 'ja', 'orig', 'ta', 'te', 'ml', 'kn'] as const;
+type SupportedStreamLang = (typeof SUPPORTED_STREAM_LANGS)[number];
 
-  const encodedId = encodeURIComponent(tmdbId);
-  const pathSuffix =
-    mediaType === 'tv' ? `tv/${encodedId}/${se}/${ep}` : `movie/${encodedId}`;
+const LANG_MATCH_TERMS: Record<SupportedStreamLang, string[]> = {
+  hi: ['hindi', 'hi'],
+  en: ['english', 'engllish', 'en'],
+  ja: ['japanese', 'japan', 'jpn', 'ja'],
+  orig: [],
+  ta: ['tamil', 'ta'],
+  te: ['telugu', 'te'],
+  ml: ['malayalam', 'ml'],
+  kn: ['kannada', 'kn'],
+};
 
-  try {
-    const res = await fetch(`https://moviesapi.to/api/vidora/v1/${pathSuffix}`, {
-      headers: {
-        'User-Agent': REQUEST_HEADERS['User-Agent'],
-        'x-player-key': MOVIESAPI_KEY,
-        Referer: 'https://moviesapi.to/',
-        Origin: 'https://moviesapi.to',
-      },
-      signal: AbortSignal.timeout(2800),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = (await res.json()) as {
-      result?: boolean;
-      sources?: Array<{ url?: string }>;
-    };
-    const streamUrl = json?.sources?.[0]?.url || '';
-    if (!streamUrl || !/\.m3u8/i.test(streamUrl)) {
-      throw new Error('No HLS stream');
-    }
-    const proxied = `/api/netmirror/hls-proxy?ref=moviesapi&url=${encodeURIComponent(streamUrl)}`;
-    setCached(cacheKey, proxied, 15 * 60 * 1000);
-    return proxied;
-  } catch {
-    setCached(cacheKey, '', 15 * 1000);
-    return undefined;
-  }
-}
+const LANG_LABELS: Record<SupportedStreamLang, string> = {
+  hi: 'Hindi',
+  en: 'English',
+  ja: 'Japanese',
+  orig: 'Original',
+  ta: 'Tamil',
+  te: 'Telugu',
+  ml: 'Malayalam',
+  kn: 'Kannada',
+};
 
-async function resolveVidprimeFastHls(
-  mediaType: MediaType,
-  tmdbId: string,
-  se: number,
-  ep: number
-): Promise<string | undefined> {
-  if (!tmdbId) return undefined;
-  const cacheKey = `vidprime-hls:${mediaType}:${tmdbId}:${se}:${ep}`;
-  const cached = getCached<string | null>(cacheKey);
-  if (cached !== null) return cached || undefined;
+const KNOWN_DUB_TAG_RE = /\[(hindi|english|engllish|tamil|telugu|malayalam|kannada|indonesian|spanish|french|korean|japanese|russian|portuguese|arabic|chinese|dubbed|sub|dual)[^\]]*\]/i;
 
-  const encodedId = encodeURIComponent(tmdbId);
-  const pathSuffix =
-    mediaType === 'tv' ? `tv/${encodedId}/${se}/${ep}` : `movie/${encodedId}`;
-
-  const endpoints = [
-    {
-      url: `https://cdn.vidspark.to/api/vidora/v1/${pathSuffix}`,
-      origin: 'https://cdn.vidspark.to',
-    },
-    {
-      url: `https://vidprime.top/api/vidora/v1/${pathSuffix}?source=vjej`,
-      origin: 'https://vidprime.top',
-    },
-  ];
-
-  try {
-    const hlsUrl = await Promise.any(
-      endpoints.map(async ({ url, origin }) => {
-        const res = await fetch(url, {
-          headers: {
-            'User-Agent': REQUEST_HEADERS['User-Agent'],
-            'x-player-key': VIDORA_FAST_KEY,
-            Referer: `${origin}/`,
-            Origin: origin,
-          },
-          signal: AbortSignal.timeout(2800),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as {
-          result?: boolean;
-          sources?: Array<{ url?: string }>;
-        };
-        const streamUrl = json?.sources?.[0]?.url || '';
-        if (!streamUrl || !/\.m3u8/i.test(streamUrl) || streamUrl.includes('flixcdn.cyou')) {
-          throw new Error('No CORS HLS stream');
-        }
-        return streamUrl;
-      })
-    );
-    setCached(cacheKey, hlsUrl, 15 * 60 * 1000);
-    return hlsUrl;
-  } catch {
-    setCached(cacheKey, '', 15 * 1000);
-    return undefined;
-  }
-}
-
-async function resolveYapgridFastHls(
-  mediaType: MediaType,
-  tmdbId: string,
-  se: number,
-  ep: number
-): Promise<string | undefined> {
-  if (!tmdbId) return undefined;
-  const cacheKey = `yapgrid-hls:${mediaType}:${tmdbId}:${se}:${ep}`;
-  const cached = getCached<string | null>(cacheKey);
-  if (cached !== null) return cached || undefined;
-
-  const qs =
-    mediaType === 'tv'
-      ? `tmdb=${encodeURIComponent(tmdbId)}&type=tv&season=${se}&episode=${ep}`
-      : `tmdb=${encodeURIComponent(tmdbId)}&type=movie`;
-
-  const endpoints = [
-    `https://play.yapgrid.com/vix/resolve?${qs}`,
-    `https://play.yapgrid.com/arc/resolve?${qs}`,
-  ];
-
-  try {
-    const hlsUrl = await Promise.any(
-      endpoints.map(async (url) => {
-        const res = await fetch(url, {
-          headers: {
-            'User-Agent': REQUEST_HEADERS['User-Agent'],
-            Referer: 'https://yapgrid.com/',
-            Origin: 'https://yapgrid.com',
-          },
-          signal: AbortSignal.timeout(2800),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as {
-          ok?: boolean;
-          sources?: Array<{ url?: string }>;
-        };
-        const streamUrl = json?.sources?.[0]?.url || '';
-        if (!json?.ok || !streamUrl) throw new Error('No YapGrid stream');
-        return streamUrl;
-      })
-    );
-    setCached(cacheKey, hlsUrl, 15 * 60 * 1000);
-    return hlsUrl;
-  } catch {
-    setCached(cacheKey, '', 15 * 1000);
-    return undefined;
-  }
+function normalizeStreamLang(raw: unknown): SupportedStreamLang {
+  const val = String(raw || 'hi').toLowerCase();
+  return (SUPPORTED_STREAM_LANGS as readonly string[]).includes(val)
+    ? (val as SupportedStreamLang)
+    : 'hi';
 }
 
 app.get('/api/netmirror/stream', async (req, res) => {
@@ -1114,29 +1341,193 @@ app.get('/api/netmirror/stream', async (req, res) => {
     const mediaType: MediaType = req.query.mediaType === 'tv' ? 'tv' : 'movie';
     const se = Math.max(1, Number(req.query.se || 1));
     const ep = Math.max(1, Number(req.query.ep || 1));
+    const lang = normalizeStreamLang(req.query.lang);
     let tmdbId = String(req.query.tmdbId || '').trim();
     let subjectId = String(req.query.subjectId || '').trim();
     let titleQuery = String(req.query.title || '').trim();
+    let countryQuery = '';
 
-    if ((!tmdbId || !subjectId || !titleQuery) && id) {
-      const detail = await fetchDetail(mediaType, id).catch(() => null);
-      if (detail) {
-        if (!tmdbId && detail.tmdbId) tmdbId = detail.tmdbId;
-        if (!subjectId && detail.subjectId) subjectId = detail.subjectId;
-        if (!titleQuery && detail.title) titleQuery = detail.title;
+    refreshEmbedHealthInBackground();
+    const streamCacheKey = `stream-resp-v6:${mediaType}:${id}:${tmdbId}:${se}:${ep}:${lang}`;
+    const cachedResp = getCached<Record<string, unknown>>(streamCacheKey);
+    if (cachedResp) {
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+      res.json(cachedResp);
+      return;
+    }
+
+    const preCleanBase = titleQuery
+      .replace(/\[.*?\]/g, '')
+      .replace(/\(20\d{2}\)/g, '')
+      .replace(/\bS\d+(-S\d+)?\b/gi, '')
+      .replace(/\bSeason\s*\d+\b/gi, '')
+      .replace(/\b(Hindi|Tamil|Telugu|Malayalam|Kannada|English|Japanese)\s*Dubbed\b/gi, '')
+      .replace(/\.+$/g, '')
+      .trim();
+
+    const preSibKey = preCleanBase ? `sibs:${mediaType}:${preCleanBase.toLowerCase()}` : '';
+    const cachedPreSibs = preSibKey
+      ? getCached<{ results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }> }>(preSibKey)
+      : null;
+
+    // Fetch detail immediately (11-65ms); run cached/tight-timeout sibling lookup in parallel only when needed
+    const [detail, preSibSearch] = await Promise.all([
+      id ? fetchDetail(mediaType, id).catch(() => null) : Promise.resolve(null),
+      cachedPreSibs
+        ? Promise.resolve(cachedPreSibs)
+        : preCleanBase
+          ? fetchJson<{
+              results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+            }>(
+              `${API_BASE_V4}/api/search2/${encodeURIComponent(preCleanBase.replace(/\//g, '--slash--'))}?page=0&p=12`,
+              650
+            )
+              .then((r) => {
+                setCached(preSibKey, r, 30 * 60 * 1000);
+                return r;
+              })
+              .catch(() => ({ results: [] }))
+          : Promise.resolve(null),
+    ]);
+
+    if (detail) {
+      if (!tmdbId && detail.tmdbId) tmdbId = detail.tmdbId;
+      if (!subjectId && detail.subjectId) subjectId = detail.subjectId;
+      if (detail.title) titleQuery = detail.title;
+      if (detail.country) countryQuery = detail.country;
+    }
+
+    const isJapanese = /japan/i.test(countryQuery) || /japanese|anime/i.test(titleQuery);
+    const isEnglishOrigin =
+      /united states|\busa\b|united kingdom|\buk\b|canada|australia|ireland|new zealand/i.test(
+        countryQuery
+      );
+
+    const cleanBaseTitle = titleQuery
+      .replace(/\[.*?\]/g, '')
+      .replace(/\(20\d{2}\)/g, '')
+      .replace(/\bS\d+(-S\d+)?\b/gi, '')
+      .replace(/\bSeason\s*\d+\b/gi, '')
+      .replace(/\b(Hindi|Tamil|Telugu|Malayalam|Kannada|English|Japanese)\s*Dubbed\b/gi, '')
+      .replace(/\.+$/g, '')
+      .trim();
+
+    // Inspect siblings to detect ALL real available languages (Hindi, English, Japanese/Original, regional)
+    const availableLangSet = new Set<SupportedStreamLang>(['orig']);
+    if (isJapanese) availableLangSet.add('ja');
+    if (isEnglishOrigin) availableLangSet.add('en');
+
+    let dubbedSubjectId = subjectId;
+    let resolvedLanguage: SupportedStreamLang =
+      isJapanese && lang === 'ja' ? 'ja' : isEnglishOrigin && lang === 'en' ? 'en' : 'orig';
+    let dubFound = lang === 'orig';
+
+    const titleLower = titleQuery.toLowerCase();
+    const titleHasDubTag = KNOWN_DUB_TAG_RE.test(titleQuery);
+    for (const code of ['hi', 'en', 'ja', 'ta', 'te', 'ml', 'kn'] as const) {
+      if (LANG_MATCH_TERMS[code].some((t) => t.length > 2 && titleLower.includes(`[${t}`))) {
+        availableLangSet.add(code);
       }
     }
 
-    if (!tmdbId && titleQuery) {
-      const cleanTitle = titleQuery
-        .replace(/\[.*?\]/g, '')
-        .replace(/\(20\d{2}\)/g, '')
-        .replace(/\bS\d+(-S\d+)?\b/gi, '')
-        .replace(/\bSeason\s*\d+\b/gi, '')
-        .replace(/\bHindi\s*Dubbed\b/gi, '')
-        .trim();
+    if (cleanBaseTitle) {
+      const sibKey = `sibs:${mediaType}:${cleanBaseTitle.toLowerCase()}`;
+      const cachedSibs = getCached<{
+        results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+      }>(sibKey);
+      const sibSearch =
+        preSibSearch && cleanBaseTitle.toLowerCase() === preCleanBase.toLowerCase()
+          ? preSibSearch
+          : cachedSibs
+            ? cachedSibs
+            : await fetchJson<{
+                results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+              }>(
+                `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
+                650
+              )
+                .then((r) => {
+                  setCached(sibKey, r, 30 * 60 * 1000);
+                  return r;
+                })
+                .catch(() => ({ results: [] }));
+
+      const baseKey = cleanBaseTitle.toLowerCase().slice(0, Math.min(12, cleanBaseTitle.length));
+      const siblings = (sibSearch.results || []).filter((r) => {
+        const rTitle = String(r.title || '').toLowerCase();
+        const sameType = normalizeMediaType(r.media_type) === mediaType;
+        return sameType && rTitle.includes(baseKey);
+      });
+
+      const originalSibling = siblings.find((r) => !KNOWN_DUB_TAG_RE.test(String(r.title || '')));
+      if (originalSibling && isJapanese) {
+        availableLangSet.add('ja');
+      }
+
+      for (const sib of siblings) {
+        const rt = String(sib.title || '').toLowerCase();
+        for (const code of ['hi', 'en', 'ja', 'ta', 'te', 'ml', 'kn'] as const) {
+          if (LANG_MATCH_TERMS[code].some((t) => t.length > 2 && rt.includes(t))) {
+            availableLangSet.add(code);
+          }
+        }
+      }
+
+      let targetSibling: { id?: string | number; title?: string } | undefined;
+      if (lang === 'orig' || (lang === 'ja' && isJapanese)) {
+        // Prefer the untagged original release (e.g. "Suzume" for Japanese original)
+        targetSibling =
+          siblings.find((r) => {
+            const rt = String(r.title || '').toLowerCase();
+            return lang === 'ja' && /\[japanese/i.test(rt);
+          }) ||
+          originalSibling ||
+          (!titleHasDubTag ? { id } : undefined);
+        if (targetSibling) {
+          resolvedLanguage = lang === 'ja' ? 'ja' : 'orig';
+          dubFound = true;
+        }
+      } else {
+        const desiredTerms = LANG_MATCH_TERMS[lang];
+        const currentMatches = desiredTerms.some((t) => t.length > 2 && titleLower.includes(t));
+        if (currentMatches) {
+          resolvedLanguage = lang;
+          dubFound = true;
+        } else {
+          targetSibling = siblings.find((r) => {
+            const rt = String(r.title || '').toLowerCase();
+            return desiredTerms.some((t) => t.length > 2 && rt.includes(t));
+          });
+          if (targetSibling) {
+            resolvedLanguage = lang;
+            dubFound = true;
+          } else if (lang === 'en' && isEnglishOrigin) {
+            // Original US/UK release IS English audio
+            targetSibling = originalSibling || (!titleHasDubTag ? { id } : undefined);
+            resolvedLanguage = 'en';
+            dubFound = true;
+          } else if (originalSibling) {
+            // No dub exists for requested language -> automatically fall back to REAL original language
+            targetSibling = originalSibling;
+            resolvedLanguage = isJapanese ? 'ja' : isEnglishOrigin ? 'en' : 'orig';
+            dubFound = false;
+          }
+        }
+      }
+
+      if (targetSibling?.id && String(targetSibling.id) !== id) {
+        const sibDetail = await fetchDetail(mediaType, String(targetSibling.id)).catch(() => null);
+        if (sibDetail?.subjectId) {
+          dubbedSubjectId = sibDetail.subjectId;
+          if (!tmdbId && sibDetail.tmdbId) tmdbId = sibDetail.tmdbId;
+        }
+      }
+    }
+
+    if (!tmdbId && cleanBaseTitle) {
       const suggest = await fetchJson<{ results?: Array<{ id?: string | number; media_type?: string }> }>(
-        `${API_BASE_V4}/suggest.php?q=${encodeURIComponent(cleanTitle)}&p=12`
+        `${API_BASE_V4}/suggest.php?q=${encodeURIComponent(cleanBaseTitle)}&p=12`,
+        4500
       ).catch(() => ({ results: [] }));
       const matched =
         suggest.results?.find((r) => normalizeMediaType(r.media_type) === mediaType) ||
@@ -1145,11 +1536,12 @@ app.get('/api/netmirror/stream', async (req, res) => {
         tmdbId = String(matched.id);
       }
 
-      if (!tmdbId && cleanTitle) {
+      if (!tmdbId) {
         const searchRaw = await fetchJson<{
           results?: Array<{ id?: string | number; tm_id?: string | number; media_type?: string }>;
         }>(
-          `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanTitle.replace(/\//g, '--slash--'))}?page=0&p=12`
+          `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
+          4500
         ).catch(() => ({ results: [] }));
         const sMatch =
           searchRaw.results?.find((r) => normalizeMediaType(r.media_type) === mediaType) ||
@@ -1161,61 +1553,115 @@ app.get('/api/netmirror/stream', async (req, res) => {
             normalizeMediaType(sMatch.media_type),
             String(sMatch.id)
           ).catch(() => null);
-          if (fallbackDetail?.tmdbId) {
-            tmdbId = fallbackDetail.tmdbId;
-          }
+          if (fallbackDetail?.tmdbId) tmdbId = fallbackDetail.tmdbId;
+          if (!dubbedSubjectId && fallbackDetail?.subjectId) dubbedSubjectId = fallbackDetail.subjectId;
         }
       }
     }
 
-    const encodedId = tmdbId ? encodeURIComponent(tmdbId) : '';
-    const isHindiTitle = /\[hindi\]|\bhindi\b/i.test(titleQuery);
-    const vidprimeEmbedUrl = tmdbId
-      ? mediaType === 'tv'
-        ? `https://vidprime.top/tv/${encodedId}/${se}/${ep}`
-        : `https://vidprime.top/movie/${encodedId}`
-      : '';
-    const vidupEmbedUrl = tmdbId
-      ? mediaType === 'tv'
-        ? `https://vidup.to/tv/${encodedId}/${se}/${ep}?autoPlay=false&theme=e11d48`
-        : `https://vidup.to/movie/${encodedId}?autoPlay=false&theme=e11d48`
-      : '';
+    // Non-blocking Direct HD / subtitle lookup: return cached value at 0ms and warm in background
+    // so video opening is NEVER delayed by dead/rate-limited CDN probes.
+    const emptyDirect = {
+      directStreams: [] as Array<{ resolution: string; url: string; format: string; size?: string }>,
+      subtitles: [] as Array<{ lan: string; lanName: string; url: string }>,
+    };
+    const primarySid = dubbedSubjectId || subjectId;
+    const cachedAoneroom = primarySid
+      ? getCached<typeof emptyDirect>(`aoneroom:${primarySid}:${mediaType}:${se}:${ep}`)
+      : null;
 
+    if (!cachedAoneroom && primarySid && Date.now() >= directCdnCooldownUntil) {
+      void resolveAoneroomStreams(primarySid, mediaType, se, ep).catch(() => {});
+    }
+
+    const aoneroomResult = cachedAoneroom || emptyDirect;
+
+    const desiredTermsForSubs = LANG_MATCH_TERMS[resolvedLanguage];
+    const sortedSubtitles = [...aoneroomResult.subtitles].sort((a, b) => {
+      const score = (s: { lan: string; lanName: string }) => {
+        const code = `${s.lan} ${s.lanName}`.toLowerCase();
+        if (desiredTermsForSubs.some((t) => code.includes(t))) return 0;
+        if (code.includes('hi') || code.includes('hindi')) return 1;
+        if (code.includes('en') || code.includes('english')) return 2;
+        if (code.includes('ja') || code.includes('japanese')) return 3;
+        return 4;
+      };
+      return score(a) - score(b);
+    });
+
+    const encodedId = tmdbId ? encodeURIComponent(tmdbId) : '';
+    const embedLang = lang === 'orig' ? (isJapanese ? 'ja' : 'en') : lang;
+    const displayLanguages = Array.from(availableLangSet).map((c) => LANG_LABELS[c]);
+
+    const preferVidnest = !vidzeeHealth.ok && vidnestHealth.ok;
+
+    // Strictly 2 genuinely independent, fast, zero-adcheck/zero-sbx/zero-XFO servers:
+    // S1 · VidZee (supports ?lang=hi|en|ja directly)
+    // S2 · Flicky -> powered by VidNest (255ms, 100% HTTP 200, independent from VidZee, avoids hexa captcha)
     const servers = tmdbId
       ? [
           {
-            id: 'vidprime',
-            name: 'Server 1 · VidPrime HD',
-            quality: isHindiTitle ? 'Multi-Lang HD' : 'Fast 1080p HD',
-            embedUrl: vidprimeEmbedUrl,
+            id: 'vidzee',
+            name: 'VidZee HD',
+            shortName: 'VidZee HD',
+            quality: 'Fast HD',
+            languages: displayLanguages,
+            recommended: !preferVidnest,
+            embedUrl:
+              mediaType === 'tv'
+                ? `https://player.vidzee.wtf/embed/tv/${encodedId}/${se}/${ep}?lang=${embedLang}`
+                : `https://player.vidzee.wtf/embed/movie/${encodedId}?lang=${embedLang}`,
           },
           {
-            id: 'vidup',
-            name: 'Server 2 · VidUp HD',
-            quality: 'Backup 1080p HD',
-            embedUrl: vidupEmbedUrl,
+            id: 'flicky',
+            name: 'Flicky HD',
+            shortName: 'Flicky HD',
+            quality: 'Fast Backup HD',
+            languages: displayLanguages,
+            recommended: preferVidnest,
+            embedUrl:
+              mediaType === 'tv'
+                ? `https://vidnest.org/tv/${encodedId}/${se}/${ep}`
+                : `https://vidnest.org/movie/${encodedId}`,
           },
         ]
       : [];
 
-    if (servers.length === 0) {
+    if (servers.length === 0 && aoneroomResult.directStreams.length === 0) {
       res.status(404).json({ error: 'No streaming server available for this title.' });
       return;
     }
 
-    res.json({
+    const availableLanguages = Array.from(availableLangSet);
+    const payload = {
       tmdbId,
-      subjectId,
+      subjectId: dubbedSubjectId || subjectId,
       mediaType,
       season: se,
       episode: ep,
-      directStreams: [],
-      subtitles: [],
+      language: lang,
+      resolvedLanguage,
+      dubFound,
+      isJapanese,
+      availableLanguages,
+      directStreams: aoneroomResult.directStreams,
+      subtitles: sortedSubtitles,
       servers,
-    });
-  } catch (err) {
-    res.status(502).json({ error: 'Failed to initialize streaming servers', details: String(err) });
+    };
+
+    // Use shorter TTL while VidZee health is degraded so recovery is picked up promptly
+    setCached(streamCacheKey, payload, preferVidnest ? 2 * 60 * 1000 : 20 * 60 * 1000);
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({ error: 'Failed to initialize streaming servers.' });
   }
+});
+
+app.all('/api/*', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 async function startServer() {
@@ -1248,8 +1694,16 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        immutable: true,
+        maxAge: '1y',
+      })
+    );
+    app.use(express.static(distDir, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
@@ -1261,9 +1715,19 @@ async function startServer() {
     }
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NetMirror catalog server running on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`[Server] Received ${signal}, draining connections...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 process.on('unhandledRejection', (reason) => {

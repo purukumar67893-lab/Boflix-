@@ -30,6 +30,7 @@ export function SearchModal({
   const [loading, setLoading] = useState(false);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -41,6 +42,7 @@ export function SearchModal({
     return () => {
       clearTimeout(t);
       window.removeEventListener('keydown', onKeyDown);
+      searchAbortRef.current?.abort();
     };
   }, [isOpen, onClose]);
 
@@ -51,21 +53,22 @@ export function SearchModal({
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       setSuggestLoading(true);
       try {
-        const res = await suggestTitles(trimmed);
-        if (!cancelled) setSuggestions(res.results.slice(0, 8));
-      } catch {
-        if (!cancelled) setSuggestions([]);
+        const res = await suggestTitles(trimmed, controller.signal);
+        if (!controller.signal.aborted) setSuggestions(res.results.slice(0, 8));
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (!controller.signal.aborted) setSuggestions([]);
       } finally {
-        if (!cancelled) setSuggestLoading(false);
+        if (!controller.signal.aborted) setSuggestLoading(false);
       }
-    }, 240);
+    }, 180);
 
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [query, isOpen, hasSubmitted]);
@@ -73,17 +76,22 @@ export function SearchModal({
   const executeSearch = async (targetQuery: string, targetPage = 0, targetType = typeFilter) => {
     const q = targetQuery.trim();
     if (!q) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setLoading(true);
     setHasSubmitted(true);
     try {
-      const res = await searchTitles(q, targetPage, targetType);
+      const res = await searchTitles(q, targetPage, targetType, controller.signal);
+      if (controller.signal.aborted) return;
       setPager(res.pager);
       setPage(targetPage);
       setResults((prev) => (targetPage === 0 ? res.results : [...prev, ...res.results]));
-    } catch {
-      if (targetPage === 0) setResults([]);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (targetPage === 0 && !controller.signal.aborted) setResults([]);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
@@ -107,7 +115,7 @@ export function SearchModal({
             className="relative flex-1"
           >
             <Search
-              className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400"
+              className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
             />
             <input
@@ -119,11 +127,11 @@ export function SearchModal({
                 setHasSubmitted(false);
               }}
               placeholder="Search movies, web series, K-dramas, or franchises..."
-              className="h-12 w-full rounded-xl border border-white/15 bg-[#141418] pl-11 pr-28 text-sm sm:text-base text-white placeholder:text-zinc-500 focus:border-rose-500 focus:outline-none"
+              className="h-12 w-full rounded-xl border border-white/15 bg-[#0b1729] pl-11 pr-28 text-sm sm:text-base text-white placeholder:text-slate-500 focus:border-[#0ea5e9] focus:outline-none"
             />
             <button
               type="submit"
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-[#0ea5e9] px-4 py-2 text-xs font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8]"
             >
               Search
             </button>
@@ -133,7 +141,7 @@ export function SearchModal({
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#141418] text-zinc-300 hover:bg-white/10 hover:text-white"
+            className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#0b1729] text-slate-300 hover:bg-white/10 hover:text-white"
           >
             <X className="h-5 w-5" />
           </button>
@@ -141,7 +149,7 @@ export function SearchModal({
 
         {/* Type filter tabs when searching */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 rounded-lg border border-white/8 bg-[#141418] p-1">
+          <div className="inline-flex items-center gap-1 rounded-lg border border-white/8 bg-[#0b1729] p-1">
             {[
               { label: 'All Results', value: '' as const },
               { label: 'Movies Only', value: '1' as const },
@@ -158,8 +166,8 @@ export function SearchModal({
                 }}
                 className={`min-h-[36px] rounded-md px-3 text-xs font-medium whitespace-nowrap transition-colors ${
                   typeFilter === opt.value
-                    ? 'bg-rose-600 text-white'
-                    : 'text-zinc-400 hover:text-zinc-100'
+                    ? 'bg-[#0ea5e9] text-[#04101d]'
+                    : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
                 {opt.label}
@@ -168,7 +176,7 @@ export function SearchModal({
           </div>
 
           {hasSubmitted && pager && (
-            <p className="font-mono text-xs text-zinc-400 tabular-nums">
+            <p className="font-mono text-xs text-slate-400 tabular-nums">
               {pager.totalResults.toLocaleString()} results for "{query.trim()}"
             </p>
           )}
@@ -178,10 +186,10 @@ export function SearchModal({
         <div className="mt-5 flex-1 overflow-y-auto pr-1">
           {!hasSubmitted && query.trim().length < 2 && (
             <div className="py-12 text-center">
-              <p className="font-display text-lg font-medium text-zinc-200">
+              <p className="font-display text-lg font-medium text-slate-200">
                 Search the Boflix catalog
               </p>
-              <p className="mt-1.5 text-sm text-zinc-400">
+              <p className="mt-1.5 text-sm text-slate-400">
                 Type at least 2 characters for instant title suggestions, or press Enter for full results.
               </p>
               <div className="mt-5 flex flex-wrap justify-center gap-2">
@@ -194,7 +202,7 @@ export function SearchModal({
                         setQuery(sample);
                         executeSearch(sample, 0, typeFilter);
                       }}
-                      className="min-h-[36px] rounded-lg border border-white/10 bg-[#141418] px-3.5 text-xs font-medium text-zinc-300 hover:border-rose-500/60 hover:text-white"
+                      className="min-h-[36px] rounded-lg border border-white/10 bg-[#0b1729] px-3.5 text-xs font-medium text-slate-300 hover:border-[#0ea5e9]/60 hover:text-white"
                     >
                       {sample}
                     </button>
@@ -208,8 +216,8 @@ export function SearchModal({
           {!hasSubmitted && query.trim().length >= 2 && (
             <div>
               <div className="mb-3 flex items-center justify-between">
-                <p className="text-xs font-medium text-zinc-400">Instant Suggestions</p>
-                {suggestLoading && <Loader2 className="h-4 w-4 animate-spin text-rose-500" />}
+                <p className="text-xs font-medium text-slate-400">Instant Suggestions</p>
+                {suggestLoading && <Loader2 className="h-4 w-4 animate-spin text-[#0ea5e9]" />}
               </div>
 
               {suggestions.length > 0 ? (
@@ -222,9 +230,9 @@ export function SearchModal({
                         onSelectItem(item);
                         onClose();
                       }}
-                      className="flex items-center gap-3.5 rounded-xl border border-white/8 bg-[#141418] p-2.5 text-left transition-colors hover:border-rose-500/50 hover:bg-white/5"
+                      className="flex items-center gap-3.5 rounded-xl border border-white/8 bg-[#0b1729] p-2.5 text-left transition-colors hover:border-[#0ea5e9]/50 hover:bg-white/5"
                     >
-                      <div className="h-16 w-12 shrink-0 overflow-hidden rounded-lg bg-zinc-900">
+                      <div className="h-16 w-12 shrink-0 overflow-hidden rounded-lg bg-slate-900">
                         <MediaImage
                           src={item.backdropPath}
                           alt={item.title}
@@ -236,7 +244,7 @@ export function SearchModal({
                         <p className="font-display text-sm font-semibold text-white truncate">
                           {item.title}
                         </p>
-                        <p className="mt-1 font-mono text-xs text-zinc-400 tabular-nums">
+                        <p className="mt-1 font-mono text-xs text-slate-400 tabular-nums">
                           {item.mediaType === 'tv' ? 'Web Series' : 'Movie'}
                           {item.releaseYear ? ` · ${item.releaseYear}` : ''}
                           {item.voteAverage !== '—' ? ` · ${item.voteAverage} IMDb` : ''}
@@ -247,7 +255,7 @@ export function SearchModal({
                 </div>
               ) : (
                 !suggestLoading && (
-                  <p className="py-8 text-center text-sm text-zinc-400">
+                  <p className="py-8 text-center text-sm text-slate-400">
                     Press Enter to run a deep search across all catalog entries.
                   </p>
                 )
@@ -262,8 +270,8 @@ export function SearchModal({
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5">
                   {Array.from({ length: 10 }).map((_, idx) => (
                     <div key={idx} className="space-y-2">
-                      <div className="aspect-[3/4] animate-pulse rounded-xl bg-zinc-900" />
-                      <div className="h-4 w-3/4 animate-pulse rounded bg-zinc-900" />
+                      <div className="aspect-[3/4] animate-pulse rounded-xl bg-slate-900" />
+                      <div className="h-4 w-3/4 animate-pulse rounded bg-slate-900" />
                     </div>
                   ))}
                 </div>
@@ -272,7 +280,7 @@ export function SearchModal({
                   <p className="font-display text-lg font-medium text-white">
                     No titles matched "{query.trim()}"
                   </p>
-                  <p className="mt-1 text-sm text-zinc-400">
+                  <p className="mt-1 text-sm text-slate-400">
                     Check spelling or switch from Movies/Series filter to All Results.
                   </p>
                 </div>
@@ -299,7 +307,7 @@ export function SearchModal({
                         type="button"
                         disabled={loading}
                         onClick={() => executeSearch(query, page + 1, typeFilter)}
-                        className="inline-flex min-h-[44px] items-center rounded-lg border border-white/12 bg-[#141418] px-6 text-sm font-medium text-zinc-100 hover:border-rose-500/60"
+                        className="inline-flex min-h-[44px] items-center rounded-lg border border-white/12 bg-[#0b1729] px-6 text-sm font-medium text-slate-100 hover:border-[#0ea5e9]/60"
                       >
                         {loading ? 'Loading...' : 'Load More Search Results'}
                       </button>

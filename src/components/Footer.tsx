@@ -6,18 +6,18 @@ interface FooterProps {
 
 export function Footer({ onNavigate }: FooterProps) {
   return (
-    <footer className="mt-12 border-t border-white/8 bg-[#09090B] py-10">
+    <footer className="mt-12 border-t border-white/8 bg-[#050b14] py-10">
       <div className="mx-auto flex max-w-[1440px] flex-col gap-6 px-4 sm:flex-row sm:items-center sm:justify-between sm:px-8 lg:px-12">
         <div>
           <span className="font-display text-lg font-bold tracking-tight text-white">
             Boflix
           </span>
-          <p className="mt-1 text-xs text-zinc-500">
+          <p className="mt-1 text-xs text-slate-500">
             Movies &amp; Web Series streaming catalog.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6 text-xs font-medium text-zinc-400">
+        <div className="flex flex-wrap items-center gap-6 text-xs font-medium text-slate-400">
           <button
             type="button"
             onClick={() => onNavigate('home')}

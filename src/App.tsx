@@ -1,15 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { CatalogBrowser } from './components/CatalogBrowser';
 import { CategoryStrip } from './components/CategoryStrip';
 import { CollectionRow } from './components/CollectionRow';
-import { DetailModal } from './components/DetailModal';
 import { Footer } from './components/Footer';
 import { HeroSpotlight } from './components/HeroSpotlight';
-import { SearchModal } from './components/SearchModal';
 import { type NavSection, TopBar } from './components/TopBar';
 import { TrendingNowRow } from './components/TrendingNowRow';
 import { WatchlistView } from './components/WatchlistView';
-import { fetchGenres, fetchHomeCatalog } from './lib/api';
+import { fetchGenres, fetchHomeCatalog, prefetchTitle } from './lib/api';
 import type {
   BrowseFilters,
   CuratedCollection,
@@ -17,6 +15,16 @@ import type {
   HomeCatalogResponse,
   MediaItem,
 } from './types/media';
+
+const DetailModal = lazy(() =>
+  import('./components/DetailModal').then((m) => ({ default: m.DetailModal }))
+);
+const QuickPicksModal = lazy(() =>
+  import('./components/QuickPicksModal').then((m) => ({ default: m.QuickPicksModal }))
+);
+const SearchModal = lazy(() =>
+  import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
+);
 
 const WATCHLIST_STORAGE_KEY = 'boflix_watchlist_v1';
 
@@ -45,6 +53,7 @@ export default function App() {
 
   const [selectedItem, setSelectedItem] = useState<MediaItem | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [picksOpen, setPicksOpen] = useState(false);
   const [watchlist, setWatchlist] = useState<MediaItem[]>(loadInitialWatchlist);
 
   const watchlistIds = useMemo(() => new Set(watchlist.map((i) => i.id)), [watchlist]);
@@ -63,6 +72,12 @@ export default function App() {
     fetchHomeCatalog()
       .then((res) => {
         setHomeData(res);
+        if (res.featured) {
+          prefetchTitle(res.featured);
+        }
+        (res.collections?.[0]?.items || []).slice(0, 2).forEach((entry) => {
+          prefetchTitle(entry);
+        });
         if (res.genres.length > 0) {
           setGenres(res.genres);
         } else {
@@ -130,12 +145,13 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#09090B] text-zinc-100">
+    <div className="min-h-screen flex flex-col bg-[#050b14] text-slate-100">
       <TopBar
         activeSection={activeCollection ? 'explore' : activeSection}
         watchlistCount={watchlist.length}
         onNavigate={handleNavigate}
         onOpenSearch={() => setSearchOpen(true)}
+        onOpenPicks={() => setPicksOpen(true)}
       />
 
       <main className="flex-1">
@@ -153,29 +169,29 @@ export default function App() {
           <>
             {homeLoading ? (
               <div className="mx-auto max-w-[1440px] px-4 py-8 sm:px-8 lg:px-12 space-y-8">
-                <div className="h-[440px] w-full animate-pulse rounded-2xl bg-[#141418]" />
+                <div className="h-[440px] w-full animate-pulse rounded-2xl bg-[#0b1729]" />
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {Array.from({ length: 4 }).map((_, i) => (
-                    <div key={i} className="h-20 animate-pulse rounded-xl bg-[#141418]" />
+                    <div key={i} className="h-20 animate-pulse rounded-xl bg-[#0b1729]" />
                   ))}
                 </div>
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-6">
                   {Array.from({ length: 6 }).map((_, i) => (
-                    <div key={i} className="aspect-[3/4] animate-pulse rounded-xl bg-[#141418]" />
+                    <div key={i} className="aspect-[3/4] animate-pulse rounded-xl bg-[#0b1729]" />
                   ))}
                 </div>
               </div>
             ) : homeError ? (
               <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 lg:px-12">
-                <div className="rounded-2xl border border-rose-500/30 bg-rose-950/20 p-10 text-center">
+                <div className="rounded-2xl border border-[#0ea5e9]/30 bg-rose-950/20 p-10 text-center">
                   <h1 className="font-display text-xl font-semibold text-white">
                     Unable to reach the Boflix catalog server
                   </h1>
-                  <p className="mt-2 text-sm text-rose-200">{homeError}</p>
+                  <p className="mt-2 text-sm text-sky-200">{homeError}</p>
                   <button
                     type="button"
                     onClick={loadHome}
-                    className="mt-6 inline-flex min-h-[44px] items-center rounded-lg bg-rose-600 px-5 text-sm font-semibold text-white hover:bg-rose-500"
+                    className="mt-6 inline-flex min-h-[44px] items-center rounded-lg bg-[#0ea5e9] px-5 text-sm font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8]"
                   >
                     Retry Connection
                   </button>
@@ -266,21 +282,42 @@ export default function App() {
 
       <Footer onNavigate={handleNavigate} />
 
-      <SearchModal
-        isOpen={searchOpen}
-        watchlistIds={watchlistIds}
-        onClose={() => setSearchOpen(false)}
-        onSelectItem={setSelectedItem}
-        onToggleWatchlist={handleToggleWatchlist}
-      />
+      {picksOpen && (
+        <Suspense fallback={null}>
+          <QuickPicksModal
+            isOpen={picksOpen}
+            seedItems={(homeData?.collections || []).flatMap((c) => c.items)}
+            watchlistIds={watchlistIds}
+            onClose={() => setPicksOpen(false)}
+            onSelectItem={setSelectedItem}
+            onToggleWatchlist={handleToggleWatchlist}
+          />
+        </Suspense>
+      )}
 
-      <DetailModal
-        item={selectedItem}
-        watchlistIds={watchlistIds}
-        onClose={() => setSelectedItem(null)}
-        onSelectItem={setSelectedItem}
-        onToggleWatchlist={handleToggleWatchlist}
-      />
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SearchModal
+            isOpen={searchOpen}
+            watchlistIds={watchlistIds}
+            onClose={() => setSearchOpen(false)}
+            onSelectItem={setSelectedItem}
+            onToggleWatchlist={handleToggleWatchlist}
+          />
+        </Suspense>
+      )}
+
+      {selectedItem && (
+        <Suspense fallback={null}>
+          <DetailModal
+            item={selectedItem}
+            watchlistIds={watchlistIds}
+            onClose={() => setSelectedItem(null)}
+            onSelectItem={setSelectedItem}
+            onToggleWatchlist={handleToggleWatchlist}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

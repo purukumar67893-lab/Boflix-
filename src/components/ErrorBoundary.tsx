@@ -29,12 +29,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen items-center justify-center bg-[#09090B] px-6 text-zinc-100">
-          <div className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-[#141418] p-8 text-center">
+        <div className="flex min-h-screen items-center justify-center bg-[#050b14] px-6 text-slate-100">
+          <div className="w-full max-w-md rounded-2xl border border-[#0ea5e9]/30 bg-[#0b1729] p-8 text-center">
             <h1 className="font-display text-xl font-semibold text-white">
               Something went wrong
             </h1>
-            <p className="mt-2 text-sm text-zinc-400">
+            <p className="mt-2 text-sm text-slate-400">
               {this.state.message || 'Please reload to restore playback and catalog browsing.'}
             </p>
             <button
@@ -43,7 +43,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 this.setState({ hasError: false, message: '' });
                 window.location.reload();
               }}
-              className="mt-6 inline-flex min-h-[44px] items-center rounded-lg bg-rose-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-rose-500"
+              className="mt-6 inline-flex min-h-[44px] items-center rounded-lg bg-[#0ea5e9] text-[#04101d] transition-colors hover:bg-[#38bdf8]"
             >
               Reload Boflix
             </button>

@@ -1,8 +1,13 @@
+import heroBackdrop from '../assets/images/hero_cinema_backdrop.webp';
+import noirSpotlight from '../assets/images/spotlight_series_noir.webp';
+import moviePosterFallback from '../assets/images/poster_fallback_movie.webp';
+import seriesPosterFallback from '../assets/images/poster_fallback_series.webp';
+
 export const GENERATED_ASSETS = {
-  heroBackdrop: '/src/assets/images/hero_cinema_backdrop_1795284479986.jpg',
-  noirSpotlight: '/src/assets/images/spotlight_series_noir_1795284479865.jpg',
-  moviePosterFallback: '/src/assets/images/poster_fallback_movie_1795284479520.jpg',
-  seriesPosterFallback: '/src/assets/images/poster_fallback_series_1795284479463.jpg',
+  heroBackdrop,
+  noirSpotlight,
+  moviePosterFallback,
+  seriesPosterFallback,
 } as const;
 
 export const STREAMING_PLATFORMS = [

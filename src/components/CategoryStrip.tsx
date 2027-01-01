@@ -52,7 +52,7 @@ export function CategoryStrip({ genres, onSelectCategory }: CategoryStripProps) 
         {/* Language-organized hubs */}
         <div>
           <div className="mb-3.5 flex items-center gap-2">
-            <Globe className="h-4 w-4 text-rose-500 shrink-0" aria-hidden="true" />
+            <Globe className="h-4 w-4 text-[#0ea5e9] shrink-0" aria-hidden="true" />
             <h2 className="font-display text-lg sm:text-xl font-semibold tracking-tight text-white">
               Browse by Language
             </h2>
@@ -64,12 +64,12 @@ export function CategoryStrip({ genres, onSelectCategory }: CategoryStripProps) 
                 key={card.label}
                 type="button"
                 onClick={() => onSelectCategory(card.filters)}
-                className="group rounded-xl border border-white/10 bg-[#141418] px-4 py-3.5 text-left transition-colors hover:border-rose-500/50 hover:bg-[#191920] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                className="group rounded-xl border border-white/10 bg-[#0b1729] px-4 py-3.5 text-left transition-colors hover:border-[#0ea5e9]/50 hover:bg-[#191920] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]"
               >
-                <p className="font-display text-sm font-semibold text-white group-hover:text-rose-300 transition-colors">
+                <p className="font-display text-sm font-semibold text-white group-hover:text-sky-300 transition-colors">
                   {card.label}
                 </p>
-                <p className="mt-0.5 text-xs text-zinc-400 line-clamp-1">{card.sublabel}</p>
+                <p className="mt-0.5 text-xs text-slate-400 line-clamp-1">{card.sublabel}</p>
               </button>
             ))}
           </div>
@@ -79,7 +79,7 @@ export function CategoryStrip({ genres, onSelectCategory }: CategoryStripProps) 
         {topGenres.length > 0 && (
           <div>
             <div className="mb-3 flex items-center gap-2">
-              <Layers className="h-4 w-4 text-rose-500 shrink-0" aria-hidden="true" />
+              <Layers className="h-4 w-4 text-[#0ea5e9] shrink-0" aria-hidden="true" />
               <h2 className="font-display text-lg sm:text-xl font-semibold tracking-tight text-white">
                 Genres
               </h2>
@@ -91,10 +91,10 @@ export function CategoryStrip({ genres, onSelectCategory }: CategoryStripProps) 
                   key={genre.tid}
                   type="button"
                   onClick={() => onSelectCategory({ type: 'all', genreId: genre.tid, sortBy: 'date' })}
-                  className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-white/10 bg-[#141418] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-rose-500/50 hover:bg-rose-600/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-white/10 bg-[#0b1729] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#0ea5e9]/50 hover:bg-[#0ea5e9]/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]"
                 >
                   <span>{genre.name}</span>
-                  <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                     {genre.count.toLocaleString()}
                   </span>
                 </button>
