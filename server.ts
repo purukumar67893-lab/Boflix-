@@ -91,6 +91,8 @@ function isSafePublicHttpsUrl(rawUrl: string): boolean {
       host.startsWith('fc') ||
       host.startsWith('fd') ||
       host.startsWith('fe80:') ||
+      host.startsWith('::ffff:') ||
+      host === '0' ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
     ) {
       return false;
@@ -597,7 +599,8 @@ app.get('/api/health', (_req, res) => {
     uptime: Math.round(process.uptime()),
     memoryMB: rssMB,
     cacheEntries: cache.size,
-    servers: ['vidzee', 'flicky'],
+    servers: ['vidsrcwork', 'videasy'],
+    health: serverHealthMap,
   });
 });
 
@@ -608,11 +611,62 @@ interface HostHealth {
   checkedAt: number;
 }
 
-let vidzeeHealth: HostHealth = { ok: true, status: 200, latencyMs: 0, checkedAt: 0 };
-let vidnestHealth: HostHealth = { ok: true, status: 200, latencyMs: 0, checkedAt: 0 };
-let healthProbeInFlight = false;
+type ServerId = 'vidsrcwork' | 'videasy';
 
-async function probeHost(url: string): Promise<HostHealth> {
+const SERVER_ORDER: ServerId[] = ['vidsrcwork', 'videasy'];
+
+const SERVER_PROBE_URLS: Record<ServerId, string> = {
+  vidsrcwork: 'https://vidsrc.work/embed/movie/550',
+  videasy: 'https://player.videasy.org/movie/550?color=0ea5e9&overlay=true',
+};
+
+const serverHealthMap: Record<ServerId, HostHealth> = {
+  vidsrcwork: { ok: true, status: 200, latencyMs: 0, checkedAt: 0 },
+  videasy: { ok: true, status: 200, latencyMs: 0, checkedAt: 0 },
+};
+
+let healthProbeInFlight = false;
+let vidsrcApiLastCheckedAt = 0;
+let vidsrcApiHealthy = false;
+let vidsrcApiStatus = 0;
+
+async function probeVidsrcApi(): Promise<{ ok: boolean; status: number }> {
+  const now = Date.now();
+  if (now - vidsrcApiLastCheckedAt < 5 * 60 * 1000) {
+    return { ok: vidsrcApiHealthy, status: vidsrcApiStatus };
+  }
+  vidsrcApiLastCheckedAt = now;
+  try {
+    const r = await fetch('https://vidsrc.work/api/scrape?id=550&type=movie', {
+      method: 'GET',
+      headers: {
+        'User-Agent': REQUEST_HEADERS['User-Agent'],
+        Referer: 'https://vidsrc.work/embed/movie/550',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) {
+      vidsrcApiHealthy = false;
+      vidsrcApiStatus = r.status;
+      return { ok: false, status: r.status };
+    }
+    const data = (await r.json().catch(() => null)) as {
+      success?: boolean;
+      sources?: unknown[];
+      error?: string;
+    } | null;
+    const hasSources = Boolean(data?.success && Array.isArray(data.sources) && data.sources.length > 0);
+    vidsrcApiHealthy = hasSources;
+    vidsrcApiStatus = hasSources ? 200 : /403/.test(String(data?.error || '')) ? 403 : 502;
+    return { ok: vidsrcApiHealthy, status: vidsrcApiStatus };
+  } catch {
+    vidsrcApiHealthy = false;
+    vidsrcApiStatus = 0;
+    return { ok: false, status: 0 };
+  }
+}
+
+async function probeHost(id: ServerId, url: string): Promise<HostHealth> {
   const t0 = Date.now();
   try {
     const r = await fetch(url, {
@@ -620,27 +674,42 @@ async function probeHost(url: string): Promise<HostHealth> {
       headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] },
       signal: AbortSignal.timeout(2500),
     });
-    const ok = r.status >= 200 && r.status < 400;
+    const htmlOk = r.status >= 200 && r.status < 400;
     // Cancel body immediately to save bandwidth
     r.body?.cancel?.().catch(() => {});
-    return { ok, status: r.status, latencyMs: Date.now() - t0, checkedAt: Date.now() };
+    if (id === 'vidsrcwork' && htmlOk) {
+      const apiHealth = await probeVidsrcApi();
+      return {
+        ok: apiHealth.ok,
+        status: apiHealth.ok ? r.status : apiHealth.status || 502,
+        latencyMs: Date.now() - t0,
+        checkedAt: Date.now(),
+      };
+    }
+    return { ok: htmlOk, status: r.status, latencyMs: Date.now() - t0, checkedAt: Date.now() };
   } catch {
     return { ok: false, status: 0, latencyMs: Date.now() - t0, checkedAt: Date.now() };
   }
 }
 
+function getFastestHealthyServerId(): ServerId {
+  const healthy = SERVER_ORDER.filter((id) => serverHealthMap[id].ok);
+  if (healthy.length === 0) return 'vidsrcwork';
+  const probed = healthy.filter((id) => serverHealthMap[id].checkedAt > 0);
+  if (probed.length === 0) return healthy[0];
+  return probed.sort((a, b) => serverHealthMap[a].latencyMs - serverHealthMap[b].latencyMs)[0];
+}
+
 function refreshEmbedHealthInBackground(): void {
   const now = Date.now();
   if (healthProbeInFlight) return;
-  if (now - vidzeeHealth.checkedAt < 45_000 && now - vidnestHealth.checkedAt < 45_000) return;
+  if (SERVER_ORDER.every((id) => now - serverHealthMap[id].checkedAt < 60_000)) return;
   healthProbeInFlight = true;
-  Promise.all([
-    probeHost('https://player.vidzee.wtf/embed/movie/1003596?lang=en'),
-    probeHost('https://vidnest.org/movie/1003596'),
-  ])
-    .then(([vz, vn]) => {
-      vidzeeHealth = vz;
-      vidnestHealth = vn;
+  Promise.all(SERVER_ORDER.map(async (id) => [id, await probeHost(id, SERVER_PROBE_URLS[id])] as const))
+    .then((results) => {
+      for (const [id, health] of results) {
+        serverHealthMap[id] = health;
+      }
     })
     .finally(() => {
       healthProbeInFlight = false;
@@ -648,19 +717,18 @@ function refreshEmbedHealthInBackground(): void {
 }
 
 app.get('/api/netmirror/stream-health', async (_req, res) => {
-  if (Date.now() - vidzeeHealth.checkedAt > 30_000 || Date.now() - vidnestHealth.checkedAt > 30_000) {
-    const [vz, vn] = await Promise.all([
-      probeHost('https://player.vidzee.wtf/embed/movie/1003596?lang=en'),
-      probeHost('https://vidnest.org/movie/1003596'),
-    ]);
-    vidzeeHealth = vz;
-    vidnestHealth = vn;
+  if (SERVER_ORDER.some((id) => Date.now() - serverHealthMap[id].checkedAt > 30_000)) {
+    const results = await Promise.all(
+      SERVER_ORDER.map(async (id) => [id, await probeHost(id, SERVER_PROBE_URLS[id])] as const)
+    );
+    for (const [id, health] of results) {
+      serverHealthMap[id] = health;
+    }
   }
   res.setHeader('Cache-Control', 'public, max-age=15');
   res.json({
-    vidzee: vidzeeHealth,
-    flicky: vidnestHealth,
-    recommended: !vidzeeHealth.ok && vidnestHealth.ok ? 'flicky' : 'vidzee',
+    ...serverHealthMap,
+    recommended: getFastestHealthyServerId(),
   });
 });
 
@@ -1095,13 +1163,25 @@ async function resolveAoneroomStreams(
         `https://h5.aoneroom.com/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(subjectId)}&se=${targetSe}&ep=${targetEp}&detail_path=${encodeURIComponent(dp)}`,
         { headers, signal: AbortSignal.timeout(1400) }
       )
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => {
+          if (r.status === 403 || r.status === 429) {
+            directCdnCooldownUntil = Date.now() + 30 * 60 * 1000;
+            return null;
+          }
+          return r.ok ? r.json() : null;
+        })
         .catch(() => null),
       fetch(
         `https://h5.aoneroom.com/wefeed-h5-bff/web/subject/download?subjectId=${encodeURIComponent(subjectId)}&se=${targetSe}&ep=${targetEp}&detail_path=${encodeURIComponent(dp)}`,
         { headers, signal: AbortSignal.timeout(1400) }
       )
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => {
+          if (r.status === 403 || r.status === 429) {
+            directCdnCooldownUntil = Date.now() + 30 * 60 * 1000;
+            return null;
+          }
+          return r.ok ? r.json() : null;
+        })
         .catch(() => null),
     ]);
 
@@ -1301,7 +1381,24 @@ app.get('/api/netmirror/hls-proxy', async (req, res) => {
   }
 });
 
-const SUPPORTED_STREAM_LANGS = ['hi', 'en', 'ja', 'orig', 'ta', 'te', 'ml', 'kn'] as const;
+const SUPPORTED_STREAM_LANGS = [
+  'hi',
+  'en',
+  'ja',
+  'orig',
+  'ta',
+  'te',
+  'ml',
+  'kn',
+  'ko',
+  'es',
+  'fr',
+  'de',
+  'zh',
+  'ar',
+  'pt',
+  'ru',
+] as const;
 type SupportedStreamLang = (typeof SUPPORTED_STREAM_LANGS)[number];
 
 const LANG_MATCH_TERMS: Record<SupportedStreamLang, string[]> = {
@@ -1313,6 +1410,14 @@ const LANG_MATCH_TERMS: Record<SupportedStreamLang, string[]> = {
   te: ['telugu', 'te'],
   ml: ['malayalam', 'ml'],
   kn: ['kannada', 'kn'],
+  ko: ['korean', 'kor', 'ko'],
+  es: ['spanish', 'esp', 'es'],
+  fr: ['french', 'fra', 'fr'],
+  de: ['german', 'deu', 'de'],
+  zh: ['chinese', 'mandarin', 'zh'],
+  ar: ['arabic', 'ara', 'ar'],
+  pt: ['portuguese', 'por', 'pt'],
+  ru: ['russian', 'rus', 'ru'],
 };
 
 const LANG_LABELS: Record<SupportedStreamLang, string> = {
@@ -1324,6 +1429,14 @@ const LANG_LABELS: Record<SupportedStreamLang, string> = {
   te: 'Telugu',
   ml: 'Malayalam',
   kn: 'Kannada',
+  ko: 'Korean',
+  es: 'Spanish',
+  fr: 'French',
+  de: 'German',
+  zh: 'Chinese',
+  ar: 'Arabic',
+  pt: 'Portuguese',
+  ru: 'Russian',
 };
 
 const KNOWN_DUB_TAG_RE = /\[(hindi|english|engllish|tamil|telugu|malayalam|kannada|indonesian|spanish|french|korean|japanese|russian|portuguese|arabic|chinese|dubbed|sub|dual)[^\]]*\]/i;
@@ -1348,7 +1461,7 @@ app.get('/api/netmirror/stream', async (req, res) => {
     let countryQuery = '';
 
     refreshEmbedHealthInBackground();
-    const streamCacheKey = `stream-resp-v6:${mediaType}:${id}:${tmdbId}:${se}:${ep}:${lang}`;
+    const streamCacheKey = `stream-resp-v15:${mediaType}:${id}:${tmdbId}:${se}:${ep}:${lang}`;
     const cachedResp = getCached<Record<string, unknown>>(streamCacheKey);
     if (cachedResp) {
       res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
@@ -1370,24 +1483,27 @@ app.get('/api/netmirror/stream', async (req, res) => {
       ? getCached<{ results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }> }>(preSibKey)
       : null;
 
-    // Fetch detail immediately (11-65ms); run cached/tight-timeout sibling lookup in parallel only when needed
+    // Fetch detail immediately (11-65ms); only await sibling search if tmdbId is not yet known
+    // or cached in memory so opening titles is NEVER delayed by extra search roundtrips.
+    const sibPromise = cachedPreSibs
+      ? Promise.resolve(cachedPreSibs)
+      : !tmdbId && preCleanBase
+        ? fetchJson<{
+            results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+          }>(
+            `${API_BASE_V4}/api/search2/${encodeURIComponent(preCleanBase.replace(/\//g, '--slash--'))}?page=0&p=12`,
+            550
+          )
+            .then((r) => {
+              setCached(preSibKey, r, 30 * 60 * 1000);
+              return r;
+            })
+            .catch(() => ({ results: [] }))
+        : Promise.resolve(null);
+
     const [detail, preSibSearch] = await Promise.all([
       id ? fetchDetail(mediaType, id).catch(() => null) : Promise.resolve(null),
-      cachedPreSibs
-        ? Promise.resolve(cachedPreSibs)
-        : preCleanBase
-          ? fetchJson<{
-              results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
-            }>(
-              `${API_BASE_V4}/api/search2/${encodeURIComponent(preCleanBase.replace(/\//g, '--slash--'))}?page=0&p=12`,
-              650
-            )
-              .then((r) => {
-                setCached(preSibKey, r, 30 * 60 * 1000);
-                return r;
-              })
-              .catch(() => ({ results: [] }))
-          : Promise.resolve(null),
+      sibPromise,
     ]);
 
     if (detail) {
@@ -1440,17 +1556,19 @@ app.get('/api/netmirror/stream', async (req, res) => {
           ? preSibSearch
           : cachedSibs
             ? cachedSibs
-            : await fetchJson<{
-                results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
-              }>(
-                `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
-                650
-              )
-                .then((r) => {
-                  setCached(sibKey, r, 30 * 60 * 1000);
-                  return r;
-                })
-                .catch(() => ({ results: [] }));
+            : tmdbId
+              ? { results: [] }
+              : await fetchJson<{
+                  results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+                }>(
+                  `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
+                  550
+                )
+                  .then((r) => {
+                    setCached(sibKey, r, 30 * 60 * 1000);
+                    return r;
+                  })
+                  .catch(() => ({ results: [] }));
 
       const baseKey = cleanBaseTitle.toLowerCase().slice(0, Math.min(12, cleanBaseTitle.length));
       const siblings = (sibSearch.results || []).filter((r) => {
@@ -1559,22 +1677,11 @@ app.get('/api/netmirror/stream', async (req, res) => {
       }
     }
 
-    // Non-blocking Direct HD / subtitle lookup: return cached value at 0ms and warm in background
-    // so video opening is NEVER delayed by dead/rate-limited CDN probes.
-    const emptyDirect = {
+    // Direct HD server removed — serve embed servers immediately with zero CDN probe delay.
+    const aoneroomResult = {
       directStreams: [] as Array<{ resolution: string; url: string; format: string; size?: string }>,
       subtitles: [] as Array<{ lan: string; lanName: string; url: string }>,
     };
-    const primarySid = dubbedSubjectId || subjectId;
-    const cachedAoneroom = primarySid
-      ? getCached<typeof emptyDirect>(`aoneroom:${primarySid}:${mediaType}:${se}:${ep}`)
-      : null;
-
-    if (!cachedAoneroom && primarySid && Date.now() >= directCdnCooldownUntil) {
-      void resolveAoneroomStreams(primarySid, mediaType, se, ep).catch(() => {});
-    }
-
-    const aoneroomResult = cachedAoneroom || emptyDirect;
 
     const desiredTermsForSubs = LANG_MATCH_TERMS[resolvedLanguage];
     const sortedSubtitles = [...aoneroomResult.subtitles].sort((a, b) => {
@@ -1591,38 +1698,42 @@ app.get('/api/netmirror/stream', async (req, res) => {
 
     const encodedId = tmdbId ? encodeURIComponent(tmdbId) : '';
     const embedLang = lang === 'orig' ? (isJapanese ? 'ja' : 'en') : lang;
+
+    // Guarantee Hindi, English, and Japanese are always included alongside detected dubs
+    availableLangSet.add('hi');
+    availableLangSet.add('en');
+    availableLangSet.add('ja');
     const displayLanguages = Array.from(availableLangSet).map((c) => LANG_LABELS[c]);
 
-    const preferVidnest = !vidzeeHealth.ok && vidnestHealth.ok;
+    const recommendedServerId = getFastestHealthyServerId();
 
-    // Strictly 2 genuinely independent, fast, zero-adcheck/zero-sbx/zero-XFO servers:
-    // S1 · VidZee (supports ?lang=hi|en|ja directly)
-    // S2 · Flicky -> powered by VidNest (255ms, 100% HTTP 200, independent from VidZee, avoids hexa captcha)
+    // 2 ad-script-free, zero-XFO, sandbox-blocker-free embed servers ordered by speed & reliability.
+    // VidSrc HD leads as Server 1 (zero WASM proof-of-work delay).
     const servers = tmdbId
       ? [
           {
-            id: 'vidzee',
-            name: 'VidZee HD',
-            shortName: 'VidZee HD',
-            quality: 'Fast HD',
+            id: 'vidsrcwork',
+            name: 'VidSrc HD',
+            shortName: 'VidSrc HD',
+            quality: 'Fast Clean HD',
             languages: displayLanguages,
-            recommended: !preferVidnest,
+            recommended: recommendedServerId === 'vidsrcwork',
             embedUrl:
               mediaType === 'tv'
-                ? `https://player.vidzee.wtf/embed/tv/${encodedId}/${se}/${ep}?lang=${embedLang}`
-                : `https://player.vidzee.wtf/embed/movie/${encodedId}?lang=${embedLang}`,
+                ? `https://vidsrc.work/embed/tv/${encodedId}/${se}/${ep}`
+                : `https://vidsrc.work/embed/movie/${encodedId}`,
           },
           {
-            id: 'flicky',
-            name: 'Flicky HD',
-            shortName: 'Flicky HD',
-            quality: 'Fast Backup HD',
+            id: 'videasy',
+            name: 'Videasy HD',
+            shortName: 'Videasy HD',
+            quality: 'Fast Clean HD',
             languages: displayLanguages,
-            recommended: preferVidnest,
+            recommended: recommendedServerId === 'videasy',
             embedUrl:
               mediaType === 'tv'
-                ? `https://vidnest.org/tv/${encodedId}/${se}/${ep}`
-                : `https://vidnest.org/movie/${encodedId}`,
+                ? `https://player.videasy.org/tv/${encodedId}/${se}/${ep}?color=0ea5e9&overlay=true&nextEpisode=true`
+                : `https://player.videasy.org/movie/${encodedId}?color=0ea5e9&overlay=true`,
           },
         ]
       : [];
@@ -1649,8 +1760,8 @@ app.get('/api/netmirror/stream', async (req, res) => {
       servers,
     };
 
-    // Use shorter TTL while VidZee health is degraded so recovery is picked up promptly
-    setCached(streamCacheKey, payload, preferVidnest ? 2 * 60 * 1000 : 20 * 60 * 1000);
+    const anyDegraded = (Object.values(serverHealthMap) as HostHealth[]).some((h) => !h.ok);
+    setCached(streamCacheKey, payload, anyDegraded ? 2 * 60 * 1000 : 20 * 60 * 1000);
     res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=600');
     res.json(payload);
   } catch {
@@ -1717,6 +1828,7 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NetMirror catalog server running on http://0.0.0.0:${PORT}`);
+    refreshEmbedHealthInBackground();
   });
 
   const shutdown = (signal: string) => {

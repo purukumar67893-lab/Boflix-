@@ -3,6 +3,7 @@ import {
   Check,
   ChevronRight,
   Film,
+  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -60,7 +61,7 @@ function getEpisodesForSeason(seasonObj?: SeasonInfo): number[] {
 }
 
 const LANGUAGE_STORAGE_KEY = 'boflix_preferred_lang_v1';
-const SERVER_STORAGE_KEY = 'boflix_preferred_server_v1';
+const SERVER_STORAGE_KEY = 'boflix_preferred_server_v5';
 
 function getInitialLanguage(): StreamLanguage {
   try {
@@ -77,12 +78,12 @@ function getInitialLanguage(): StreamLanguage {
 function getInitialServerId(): string {
   try {
     const saved = localStorage.getItem(SERVER_STORAGE_KEY);
-    if (saved === 'vidzee' || saved === 'flicky' || saved === 'original') {
+    if (saved === 'videasy' || saved === 'vidsrcwork') {
       return saved;
     }
-    return 'vidzee';
+    return 'vidsrcwork';
   } catch {
-    return 'vidzee';
+    return 'vidsrcwork';
   }
 }
 
@@ -124,6 +125,8 @@ export function DetailModal({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamRetrySeed, setStreamRetrySeed] = useState(0);
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [iframeSlow, setIframeSlow] = useState(false);
 
   const theaterRef = useRef<HTMLDivElement>(null);
   const userPickedServerRef = useRef(false);
@@ -340,9 +343,8 @@ export function DetailModal({
     setFailedEmbedIds(new Set());
 
     const applyStreamResponse = (res: Awaited<ReturnType<typeof fetchStreamServers>>) => {
-      const nextServers = (res.servers || []).slice(0, 2);
-      const nextDirect = res.directStreams || [];
-      setDirectStreams(nextDirect);
+      const nextServers = (res.servers || []).slice(0, 4);
+      setDirectStreams([]);
       setSubtitles(res.subtitles || []);
       setServers(nextServers);
       if (Array.isArray(res.availableLanguages) && res.availableLanguages.length > 0) {
@@ -352,24 +354,16 @@ export function DetailModal({
       setDubFound(res.dubFound !== false);
       setIsJapaneseTitle(Boolean(res.isJapanese));
 
-      const visibleEmbeds = nextDirect.length > 0 ? nextServers.slice(0, 1) : nextServers;
+      const visibleEmbeds = nextServers;
       const savedServer = getInitialServerId();
       const healthyRecommended = visibleEmbeds.find((s) => s.recommended)?.id;
-      const preferredDefault =
-        nextDirect.length > 0 && savedServer === 'original'
-          ? 'original'
-          : healthyRecommended && healthyRecommended !== 'vidzee'
-            ? healthyRecommended
-            : visibleEmbeds.some((s) => s.id === savedServer)
-              ? savedServer
-              : nextDirect.length > 0
-                ? 'original'
-                : healthyRecommended || visibleEmbeds[0]?.id || '';
+      const preferredDefault = visibleEmbeds.some((s) => s.id === savedServer)
+        ? savedServer
+        : healthyRecommended || visibleEmbeds[0]?.id || '';
 
       setActiveServerId((prev) => {
-        if (userPickedServerRef.current) {
-          if (prev === 'original' && nextDirect.length > 0) return prev;
-          if (visibleEmbeds.some((s) => s.id === prev)) return prev;
+        if (userPickedServerRef.current && visibleEmbeds.some((s) => s.id === prev)) {
+          return prev;
         }
         return preferredDefault;
       });
@@ -446,6 +440,27 @@ export function DetailModal({
     }
   }, [item?.id, item?.mediaType, item?.title, detail, selectedSeason, selectedEpisode, selectedLang]);
 
+  // Reset backdrop loader & slow-load prompt whenever the active embed changes
+  const activeEmbedUrlForTimer =
+    theaterMode === 'stream' &&
+    !(activeServerId === 'original' && directStreams.length > 0)
+      ? (servers.find((s) => s.id === activeServerId) || servers[0])?.embedUrl || ''
+      : '';
+
+  useEffect(() => {
+    if (!activeEmbedUrlForTimer) {
+      setIframeLoaded(false);
+      setIframeSlow(false);
+      return;
+    }
+    setIframeLoaded(false);
+    setIframeSlow(false);
+    const timer = window.setTimeout(() => {
+      setIframeSlow(true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [activeEmbedUrlForTimer, selectedSeason, selectedEpisode, iframeReloadKey]);
+
   if (!item) return null;
 
   const active = detail || item;
@@ -454,11 +469,10 @@ export function DetailModal({
     detail?.seasons.find((s) => s.se === selectedSeason) || detail?.seasons[0];
   const episodeNumbers = getEpisodesForSeason(activeSeasonObj);
 
-  const hasOriginalDirect = directStreams.length > 0;
-  const activeDirectStream = directStreams[activeDirectIdx] || directStreams[0] || null;
-  // Strictly show 2 servers total on every movie and web series
-  const visibleEmbedServers = hasOriginalDirect ? servers.slice(0, 1) : servers.slice(0, 2);
-  const isUsingOriginal = activeServerId === 'original' && hasOriginalDirect;
+  const hasOriginalDirect = false;
+  const activeDirectStream = null;
+  const visibleEmbedServers = servers.slice(0, 4);
+  const isUsingOriginal = false;
   const activeEmbedServer =
     visibleEmbedServers.find((s) => s.id === activeServerId) || visibleEmbedServers[0] || null;
 
@@ -468,30 +482,24 @@ export function DetailModal({
     shortName: string;
     isDirect: boolean;
   }> = [
-    ...(hasOriginalDirect
-      ? [
-          {
-            key: 'original',
-            label: 'S1 · Direct HD',
-            shortName: 'Direct HD',
-            isDirect: true,
-          },
-        ]
-      : []),
     ...visibleEmbedServers.map((srv, idx) => {
       const compactName = srv.shortName.replace(/\s+HD$/i, '');
       return {
         key: srv.id,
-        label: `S${(hasOriginalDirect ? 1 : 0) + idx + 1} · ${compactName}`,
+        label: `S${idx + 1} · ${compactName}`,
         shortName: srv.shortName,
         isDirect: false,
       };
     }),
-  ].slice(0, 2);
+  ];
 
   const activeChoiceKey = isUsingOriginal ? 'original' : activeEmbedServer?.id || '';
   const alternateServer =
-    serverChoices.find((choice) => choice.key !== activeChoiceKey) || null;
+    serverChoices.find(
+      (choice) => choice.key !== activeChoiceKey && !failedEmbedIds.has(choice.key)
+    ) ||
+    serverChoices.find((choice) => choice.key !== activeChoiceKey) ||
+    null;
 
   const selectServerChoice = (key: string) => {
     userPickedServerRef.current = true;
@@ -585,15 +593,19 @@ export function DetailModal({
 
               {theaterMode === 'stream' ? (
                 streamLoading && !activeEmbedServer && !activeDirectStream ? (
-                  <div className="relative h-full w-full bg-black overflow-hidden" aria-label="Player stage">
+                  <div className="relative h-full w-full bg-[#050b14] overflow-hidden" aria-label="Player stage">
                     <MediaImage
                       src={active.backdropPath || GENERATED_ASSETS.heroBackdrop}
                       alt={active.title}
                       mediaType={active.mediaType}
                       variant="backdrop"
                       priority
-                      className="h-full w-full object-cover opacity-35"
+                      className="h-full w-full object-cover opacity-45 blur-[2px]"
                     />
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/35">
+                      <Loader2 className="h-9 w-9 animate-spin text-[#0ea5e9]" />
+                      <span className="text-xs font-medium text-slate-200">Loading player...</span>
+                    </div>
                   </div>
                 ) : isUsingOriginal && activeDirectStream ? (
                   directError ? (
@@ -710,33 +722,74 @@ export function DetailModal({
                       </div>
                     </div>
                   ) : (
-                    /* Popup & redirect blocker: omits allow-popups and allow-top-navigation. Direct mount with zero extra overlay. */
-                    <iframe
-                      key={`${activeEmbedServer.id}-${active.id}-${selectedSeason}-${selectedEpisode}-${selectedLang}-${iframeReloadKey}`}
-                      src={activeEmbedServer.embedUrl}
-                      title={`${active.title} — ${activeEmbedServer.name}`}
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen; screen-wake-lock"
-                      allowFullScreen
-                      loading="eager"
-                      referrerPolicy="origin"
-                      onError={() => {
-                        const failedId = activeEmbedServer.id;
-                        const alreadyFailedAlt = alternateServer
-                          ? failedEmbedIds.has(alternateServer.key)
-                          : true;
-                        setFailedEmbedIds((prev) => {
-                          const next = new Set(prev);
-                          next.add(failedId);
-                          return next;
-                        });
-                        // One-time automatic failover to the independent backup server
-                        if (alternateServer && !alreadyFailedAlt) {
-                          setActiveServerId(alternateServer.key);
-                        }
-                      }}
-                      className="h-full w-full border-0 bg-black"
-                    />
+                    /* Sandbox disabled for full unrestricted server compatibility. Backdrop loader prevents black screen while iframe initializes. */
+                    <div className="relative h-full w-full bg-[#050b14]">
+                      <iframe
+                        key={`${activeEmbedServer.id}-${active.id}-${selectedSeason}-${selectedEpisode}-${iframeReloadKey}`}
+                        src={activeEmbedServer.embedUrl}
+                        title={`${active.title} — ${activeEmbedServer.name}`}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen; screen-wake-lock"
+                        allowFullScreen
+                        loading="eager"
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        onLoad={() => {
+                          setIframeLoaded(true);
+                          setIframeSlow(false);
+                        }}
+                        onError={() => {
+                          const failedId = activeEmbedServer.id;
+                          const nextFailed = new Set(failedEmbedIds);
+                          nextFailed.add(failedId);
+                          setFailedEmbedIds(nextFailed);
+                          const nextCandidate = serverChoices.find(
+                            (choice) => choice.key !== failedId && !nextFailed.has(choice.key)
+                          );
+                          if (nextCandidate) {
+                            setActiveServerId(nextCandidate.key);
+                          }
+                        }}
+                        className="h-full w-full border-0 bg-black"
+                      />
+
+                      {!iframeLoaded && !iframeSlow && (
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-[#050b14]/90 transition-opacity duration-300"
+                        >
+                          <MediaImage
+                            src={active.backdropPath || GENERATED_ASSETS.heroBackdrop}
+                            alt=""
+                            mediaType={active.mediaType}
+                            variant="backdrop"
+                            className="absolute inset-0 h-full w-full object-cover opacity-35 blur-sm"
+                          />
+                          <div className="relative z-10 flex flex-col items-center gap-2.5">
+                            <Loader2 className="h-9 w-9 animate-spin text-[#0ea5e9]" />
+                            <span className="text-xs font-medium text-slate-100 drop-shadow">
+                              Connecting to {activeEmbedServer.shortName}...
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {!iframeLoaded && iframeSlow && (
+                        <div className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#050b14]/92 px-3 py-2 text-xs text-slate-200 shadow-lg backdrop-blur-md">
+                          <span className="whitespace-nowrap text-slate-300">
+                            Slow to load?
+                          </span>
+                          {alternateServer && (
+                            <button
+                              type="button"
+                              onClick={() => selectServerChoice(alternateServer.key)}
+                              className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-[#0ea5e9] px-2.5 font-semibold text-[#04101d] hover:bg-[#38bdf8] whitespace-nowrap"
+                            >
+                              <SkipForward className="h-3 w-3" />
+                              <span>Try {alternateServer.shortName}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#050b14] p-6 text-center">
@@ -799,7 +852,7 @@ export function DetailModal({
             </div>
           </div>
 
-          {/* Clean Player Controls: 2 Fast Servers with Built-in Language Selector INSIDE each server */}
+          {/* Clean Player Controls: 4 Fast Servers with Built-in Language Selector INSIDE each server */}
           <div className="border-b border-white/8 bg-[#0b1729] px-4 py-3.5 sm:px-6 space-y-3">
             {/* Compact Header + Quick Action Tools */}
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -869,14 +922,16 @@ export function DetailModal({
               </div>
             </div>
 
-            {/* Strictly 2 Server Cards — Full readable names + Language selector INSIDE each server */}
+            {/* Fast Ad-Free Server Cards — Full readable names + Multi-Language selector INSIDE each server */}
             <div className="grid grid-cols-2 gap-2.5">
-              {serverChoices.map((choice) => {
+              {serverChoices.map((choice, idx) => {
                 const isActive = theaterMode === 'stream' && activeChoiceKey === choice.key;
+                const spanLastOdd =
+                  serverChoices.length === 3 && idx === 2 ? 'col-span-2 sm:col-span-1' : '';
                 return (
                   <div
                     key={choice.key}
-                    className={`flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between rounded-xl border p-2 transition-all ${
+                    className={`flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between rounded-xl border p-2 transition-all ${spanLastOdd} ${
                       isActive
                         ? 'border-[#0ea5e9] bg-[#0ea5e9] text-[#04101d] shadow-md'
                         : 'border-white/10 bg-[#050b14] text-slate-200 hover:border-[#0ea5e9]/60'
@@ -907,19 +962,7 @@ export function DetailModal({
                           : 'border-white/15 bg-[#0d1829] text-slate-100'
                       }`}
                     >
-                      {STREAM_LANGUAGE_OPTIONS.filter((opt) => {
-                        if (opt.code === 'hi' || opt.code === 'en' || opt.code === 'orig') {
-                          return true;
-                        }
-                        if (opt.code === 'ja') {
-                          return (
-                            isJapaneseTitle ||
-                            availableLangs.includes('ja') ||
-                            selectedLang === 'ja'
-                          );
-                        }
-                        return availableLangs.includes(opt.code) || selectedLang === opt.code;
-                      }).map((opt) => (
+                      {STREAM_LANGUAGE_OPTIONS.map((opt) => (
                         <option
                           key={opt.code}
                           value={opt.code}
@@ -992,18 +1035,20 @@ export function DetailModal({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={startStreaming}
-                  className="inline-flex min-h-[44px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl bg-[#0ea5e9] px-5 text-sm font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8] whitespace-nowrap"
-                >
-                  <Play className="h-4 w-4 fill-current" />
-                  <span>
-                    {active.mediaType === 'tv'
-                      ? `Watch S${selectedSeason} E${selectedEpisode}`
-                      : 'Play Now'}
-                  </span>
-                </button>
+                {theaterMode !== 'stream' && (
+                  <button
+                    type="button"
+                    onClick={startStreaming}
+                    className="inline-flex min-h-[44px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl bg-[#0ea5e9] px-5 text-sm font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8] whitespace-nowrap"
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    <span>
+                      {active.mediaType === 'tv'
+                        ? `Watch S${selectedSeason} E${selectedEpisode}`
+                        : 'Play Now'}
+                    </span>
+                  </button>
+                )}
 
                 {detail?.trailerUrl && (
                   <button

@@ -207,6 +207,7 @@ export function fetchStreamServers(params: {
     se: String(se),
     ep: String(ep),
     lang,
+    v: '7',
   });
   if (params.tmdbId) qs.set('tmdbId', params.tmdbId);
   if (params.subjectId) qs.set('subjectId', params.subjectId);
@@ -230,7 +231,10 @@ export function fetchStreamServers(params: {
 function getPreferredLangSafe(): StreamLanguage {
   try {
     const saved = localStorage.getItem('boflix_preferred_lang_v1');
-    if (saved && ['hi', 'en', 'ja', 'orig', 'ta', 'te', 'ml', 'kn'].includes(saved)) {
+    if (
+      saved &&
+      ['hi', 'en', 'ja', 'orig', 'ta', 'te', 'ml', 'kn', 'ko', 'es', 'fr', 'de', 'zh', 'ar', 'pt', 'ru'].includes(saved)
+    ) {
       return saved as StreamLanguage;
     }
   } catch {

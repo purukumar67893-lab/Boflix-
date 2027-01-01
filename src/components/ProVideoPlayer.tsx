@@ -226,6 +226,7 @@ export function ProVideoPlayer({
 
   const [qualityMode, setQualityMode] = useState<'auto' | string>('auto');
   const [directIdx, setDirectIdx] = useState<number>(() => pickBestAutoDirectIndex(directStreams));
+  const [useProxyFallback, setUseProxyFallback] = useState(false);
 
   // Playback state
   const [isPlaying, setIsPlaying] = useState(false);
@@ -278,6 +279,7 @@ export function ProVideoPlayer({
     setActiveHlsHeight(0);
     setQualityMode('auto');
     setDirectIdx(pickBestAutoDirectIndex(directStreams));
+    setUseProxyFallback(false);
     setHasError(false);
     setErrorMessage('');
     setIsBuffering(true);
@@ -317,8 +319,19 @@ export function ProVideoPlayer({
     return [];
   }, [isHlsMode, hlsLevels, directStreams]);
 
-  const activeDirectUrl =
+  const rawActiveDirectUrl =
     singleSrc || directStreams[directIdx]?.url || directStreams[0]?.url || '';
+  const activeDirectUrl =
+    useProxyFallback && /^https:\/\//i.test(rawActiveDirectUrl)
+      ? `/api/netmirror/direct-stream?url=${encodeURIComponent(rawActiveDirectUrl)}`
+      : rawActiveDirectUrl;
+
+  // Ensure external direct MP4 CDNs never receive a Referer header (avoids CDN 429 blocks).
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.setAttribute('referrerpolicy', 'no-referrer');
+  }, [activeDirectUrl, isHlsMode, reloadTick]);
 
   // Attach adaptive HLS playback (dynamically imported to keep initial bundle lean)
   useEffect(() => {
@@ -662,7 +675,10 @@ export function ProVideoPlayer({
       className="group relative h-full w-full select-none overflow-hidden bg-black focus:outline-none"
     >
       <video
-        ref={videoRef}
+        ref={(el) => {
+          videoRef.current = el;
+          if (el) el.setAttribute('referrerpolicy', 'no-referrer');
+        }}
         key={isHlsMode ? `hls-${reloadTick}` : `${activeDirectUrl}-${reloadTick}`}
         src={isHlsMode ? undefined : activeDirectUrl}
         poster={poster}
@@ -712,9 +728,16 @@ export function ProVideoPlayer({
         onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
         onError={() => {
           if (isHlsMode) return;
+          // Auto-retry via same-origin Range proxy if direct CDN rejects Referer/Origin (e.g. 403/429)
+          if (!useProxyFallback && /^https:\/\//i.test(rawActiveDirectUrl)) {
+            pendingSeekRef.current = videoRef.current?.currentTime || 0;
+            setUseProxyFallback(true);
+            return;
+          }
           // Auto-fallback to next available direct resolution before showing error
           if (!singleSrc && directIdx + 1 < directStreams.length) {
             pendingSeekRef.current = videoRef.current?.currentTime || 0;
+            setUseProxyFallback(false);
             setDirectIdx((i) => i + 1);
             return;
           }

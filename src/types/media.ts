@@ -93,7 +93,23 @@ export interface SubtitleTrack {
   url: string;
 }
 
-export type StreamLanguage = 'hi' | 'en' | 'ja' | 'orig' | 'ta' | 'te' | 'ml' | 'kn';
+export type StreamLanguage =
+  | 'hi'
+  | 'en'
+  | 'ja'
+  | 'orig'
+  | 'ta'
+  | 'te'
+  | 'ml'
+  | 'kn'
+  | 'ko'
+  | 'es'
+  | 'fr'
+  | 'de'
+  | 'zh'
+  | 'ar'
+  | 'pt'
+  | 'ru';
 
 export const STREAM_LANGUAGE_OPTIONS: Array<{ code: StreamLanguage; label: string }> = [
   { code: 'hi', label: 'Hindi' },
@@ -104,6 +120,14 @@ export const STREAM_LANGUAGE_OPTIONS: Array<{ code: StreamLanguage; label: strin
   { code: 'te', label: 'Telugu' },
   { code: 'ml', label: 'Malayalam' },
   { code: 'kn', label: 'Kannada' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'zh', label: 'Chinese' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'ru', label: 'Russian' },
 ];
 
 export interface StreamServer {
@@ -134,4 +158,3 @@ export interface StreamResponse {
   subtitles: SubtitleTrack[];
   servers: StreamServer[];
 }
-
